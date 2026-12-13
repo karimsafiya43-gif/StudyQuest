@@ -126,6 +126,35 @@ class HomeNavigationTests(unittest.TestCase):
             r'(?m)^<div class="leaderboard-row leaderboard-first leaderboard-you">',
         )
 
+    def test_mood_worlds_one_night_cram_and_study_timer_render_cleanly(self):
+        app_path = str(Path(__file__).with_name("app.py"))
+        worlds = [
+            "🌸 Aesthetic Pinteresty",
+            "❄️ Wintery Cozy Formal",
+            "🖤 Dark Strict Mode",
+            "🎉 Light Mode Fun",
+        ]
+        for world in worlds:
+            with self.subTest(world=world):
+                app = AppTest.from_file(app_path, default_timeout=30)
+                app.session_state["supabase_auth"] = _HomeNavigationStore.session
+                app.session_state["study_profile"] = {"display_name": "Learner"}
+                app.session_state["game_theme"] = world
+                app.session_state["enable_study_timer"] = True
+                app.session_state["navigation"] = "🦉  One-Night Cram"
+
+                with patch.object(
+                    SupabaseStore,
+                    "from_settings",
+                    return_value=_HomeNavigationStore(),
+                ):
+                    app.run()
+
+                self.assertFalse(
+                    app.exception,
+                    [item.message for item in app.exception],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

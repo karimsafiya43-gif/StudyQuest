@@ -13,14 +13,21 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from study_engine import (
     DEFAULT_CLOUDFLARE_MODEL,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GROQ_MODEL,
     DEFAULT_MODEL,
     DEFAULT_OLLAMA_HOST,
+    DEFAULT_OPENROUTER_MODEL,
+    GROQ_ENDPOINT,
+    OPENROUTER_ENDPOINT,
     CloudflareWorkersAIClient,
+    FallbackModelClient,
     GeminiClient,
     JSONModelClient,
     ModelServiceError,
     OllamaClient,
+    OpenAICompatibleClient,
     StudyContentError,
+    answer_pdf_question,
     extract_pdf_text,
     generate_concept_review,
     generate_quest_questions,
@@ -41,38 +48,192 @@ def _setting(name: str, default: str = "") -> str:
     return secret_value.strip() if isinstance(secret_value, str) else default
 
 
-def _client_and_model() -> tuple[JSONModelClient, str]:
-    provider = _setting("STUDYQUEST_AI_PROVIDER", "gemini").lower()
+def _build_provider_client(
+    provider: str,
+    custom_key: str = "",
+    custom_model: str = "",
+    custom_host: str = "",
+) -> tuple[JSONModelClient, str] | None:
+    provider = provider.lower().strip()
+    if provider == "gemini":
+        api_key = custom_key or _setting("GEMINI_API_KEY")
+        if not api_key:
+            return None
+        model = custom_model or _setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        return GeminiClient(api_key, max_output_tokens=8_192), model or DEFAULT_GEMINI_MODEL
+    if provider == "groq":
+        api_key = custom_key or _setting("GROQ_API_KEY")
+        if not api_key:
+            return None
+        model = custom_model or _setting("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+        return (
+            OpenAICompatibleClient(GROQ_ENDPOINT, api_key, max_tokens=4_096),
+            model or DEFAULT_GROQ_MODEL,
+        )
+    if provider == "openrouter":
+        api_key = custom_key or _setting("OPENROUTER_API_KEY")
+        if not api_key:
+            return None
+        model = custom_model or _setting("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL)
+        return (
+            OpenAICompatibleClient(
+                OPENROUTER_ENDPOINT,
+                api_key,
+                max_tokens=4_096,
+                extra_headers={"X-Title": "StudyQuest"},
+            ),
+            model or DEFAULT_OPENROUTER_MODEL,
+        )
     if provider == "cloudflare":
         account_id = _setting("CLOUDFLARE_ACCOUNT_ID")
-        api_token = _setting("CLOUDFLARE_API_TOKEN")
+        api_token = custom_key or _setting("CLOUDFLARE_API_TOKEN")
         if not account_id or not api_token:
-            raise ModelServiceError(
-                "Study tools aren't configured yet. Please ask the app administrator "
-                "to check the settings."
-            )
-        model = _setting("CLOUDFLARE_MODEL", DEFAULT_CLOUDFLARE_MODEL)
+            return None
+        model = custom_model or _setting("CLOUDFLARE_MODEL", DEFAULT_CLOUDFLARE_MODEL)
         return (
             CloudflareWorkersAIClient(account_id, api_token),
             model or DEFAULT_CLOUDFLARE_MODEL,
         )
-    if provider == "gemini":
-        api_key = _setting("GEMINI_API_KEY")
-        if not api_key:
-            raise ModelServiceError(
-                "Study tools aren't configured yet. Please ask the app administrator "
-                "to check the settings."
-            )
-        model = _setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-        return GeminiClient(api_key), model or DEFAULT_GEMINI_MODEL
     if provider == "ollama":
-        model = _setting("OLLAMA_MODEL", DEFAULT_MODEL)
-        host = _setting("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
-        return OllamaClient(host or DEFAULT_OLLAMA_HOST), model or DEFAULT_MODEL
-    raise ModelServiceError(
-        "Study tools aren't configured yet. Please ask the app administrator "
-        "to check the settings."
-    )
+        model = custom_model or _setting("OLLAMA_MODEL", DEFAULT_MODEL)
+        host = custom_host or _setting("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
+        return (
+            OllamaClient(host or DEFAULT_OLLAMA_HOST, num_predict=4_096),
+            model or DEFAULT_MODEL,
+        )
+    return None
+
+
+def _client_and_model() -> tuple[JSONModelClient, str]:
+    custom_cfg = st.session_state.get("custom_ai_config")
+    if isinstance(custom_cfg, dict):
+        selected_provider = str(custom_cfg.get("provider", "auto")).lower()
+        custom_key = str(custom_cfg.get("api_key", "")).strip()
+        custom_model = str(custom_cfg.get("model", "")).strip()
+        custom_host = str(custom_cfg.get("ollama_host", "")).strip()
+    else:
+        selected_provider = "auto"
+        custom_key = ""
+        custom_model = ""
+        custom_host = ""
+
+    default_provider = _setting("STUDYQUEST_AI_PROVIDER", "gemini").lower()
+
+    if selected_provider != "auto":
+        built = _build_provider_client(
+            selected_provider,
+            custom_key=custom_key,
+            custom_model=custom_model,
+            custom_host=custom_host,
+        )
+        if built is not None:
+            return built
+        raise ModelServiceError(
+            f"The selected AI provider ({selected_provider}) needs an API key or server configured."
+        )
+
+    # Auto mode: prioritize custom key / default provider, then any configured fallbacks
+    candidate_order: list[str] = []
+    for name in (default_provider, "gemini", "groq", "openrouter", "cloudflare"):
+        if name and name not in candidate_order:
+            candidate_order.append(name)
+
+    providers: list[tuple[JSONModelClient, str]] = []
+    for idx, name in enumerate(candidate_order):
+        built = _build_provider_client(
+            name,
+            custom_key=custom_key if idx == 0 else "",
+            custom_model=custom_model if idx == 0 else "",
+            custom_host=custom_host,
+        )
+        if built is not None:
+            providers.append(built)
+
+    if default_provider == "ollama" or _setting("OLLAMA_ENABLED", "").lower() in {"1", "true", "yes"}:
+        ollama_built = _build_provider_client("ollama", custom_model=custom_model, custom_host=custom_host)
+        if ollama_built is not None:
+            providers.append(ollama_built)
+
+    if not providers:
+        raise ModelServiceError(
+            "Study tools aren't configured yet. Add an API key in AI Engine Settings or ask the administrator."
+        )
+    if len(providers) == 1:
+        return providers[0]
+    return FallbackModelClient(providers), providers[0][1]
+
+
+def render_ai_engine_settings() -> None:
+    """Allow learners to pick unlimited local Ollama, fallback mode, or bring their own key."""
+    with st.expander("⚡ Unlimited AI Engine & Model Settings"):
+        st.caption(
+            "Use Auto Fallback across configured providers, bring your own free API key "
+            "(never saved to the database), or connect local Ollama for unlimited offline study."
+        )
+        current = st.session_state.get("custom_ai_config") or {}
+        provider_options = ["auto", "gemini", "groq", "openrouter", "cloudflare", "ollama"]
+        provider_labels = {
+            "auto": "Auto (Smart Fallback Chain)",
+            "gemini": "Google Gemini (Long-Context PDF)",
+            "groq": "Groq (Ultra-Fast Llama 3.3)",
+            "openrouter": "OpenRouter (Free & Pro Models)",
+            "cloudflare": "Cloudflare Workers AI",
+            "ollama": "Local Ollama (Unlimited Offline)",
+        }
+        default_idx = (
+            provider_options.index(current.get("provider", "auto"))
+            if current.get("provider", "auto") in provider_options
+            else 0
+        )
+        provider = st.selectbox(
+            "AI Provider",
+            provider_options,
+            index=default_idx,
+            format_func=lambda p: provider_labels.get(p, p),
+            key="ai_cfg_provider",
+        )
+        model_placeholders = {
+            "auto": "Leave blank for provider default",
+            "gemini": DEFAULT_GEMINI_MODEL,
+            "groq": DEFAULT_GROQ_MODEL,
+            "openrouter": DEFAULT_OPENROUTER_MODEL,
+            "cloudflare": DEFAULT_CLOUDFLARE_MODEL,
+            "ollama": DEFAULT_MODEL,
+        }
+        model_name = st.text_input(
+            "Model override (optional)",
+            value=current.get("model", ""),
+            placeholder=model_placeholders.get(provider, ""),
+            key="ai_cfg_model",
+        )
+        api_key = ""
+        ollama_host = current.get("ollama_host", DEFAULT_OLLAMA_HOST)
+        if provider == "ollama":
+            ollama_host = st.text_input(
+                "Ollama Host URL",
+                value=ollama_host,
+                placeholder=DEFAULT_OLLAMA_HOST,
+                key="ai_cfg_ollama_host",
+            )
+        else:
+            api_key = st.text_input(
+                "Personal API Key (optional, kept in this session only)",
+                value=current.get("api_key", ""),
+                type="password",
+                key="ai_cfg_api_key",
+            )
+        col1, col2 = st.columns(2)
+        if col1.button("Save AI settings", use_container_width=True, key="save_ai_cfg"):
+            st.session_state["custom_ai_config"] = {
+                "provider": provider,
+                "model": model_name.strip(),
+                "api_key": api_key.strip(),
+                "ollama_host": ollama_host.strip() or DEFAULT_OLLAMA_HOST,
+            }
+            st.success("AI engine settings updated for this session.")
+        if col2.button("Reset to default", use_container_width=True, key="reset_ai_cfg"):
+            st.session_state.pop("custom_ai_config", None)
+            st.info("Reset to default app AI settings.")
 
 
 def _commit_lesson(
@@ -290,7 +451,7 @@ def _render_quiz(
 
         review = lesson["reviews"].get(question_id)
         if isinstance(review, dict):
-            _render_review(lesson, question_id, topic, question)
+            _render_review(lesson, question_id, topic, question, store)
             continue
 
         st.markdown("Would you like to study this concept again?")
@@ -509,6 +670,228 @@ def _render_revision_practice(
                         st.rerun()
 
 
+def get_pdf_text_for_document(
+    document: dict[str, Any],
+    store: SupabaseStore | None,
+) -> str:
+    document_id = str(document.get("id") or "")
+    cache = st.session_state.setdefault("pdf_text_cache", {})
+    if document_id and isinstance(cache.get(document_id), str) and cache[document_id]:
+        return cache[document_id]
+    pdf_bytes = document.get("pdf_bytes")
+    if not isinstance(pdf_bytes, (bytes, bytearray)) and store is not None:
+        pdf_bytes = store.download_document(document)
+    if not isinstance(pdf_bytes, (bytes, bytearray)):
+        return ""
+    text = extract_pdf_text(bytes(pdf_bytes))
+    if document_id:
+        cache[document_id] = text
+    return text
+
+
+def _render_topic_details(topic: dict[str, Any]) -> None:
+    detailed_summary = topic.get("detailed_summary")
+    if isinstance(detailed_summary, str) and detailed_summary.strip():
+        st.markdown(
+            f'<div class="sq-callout"><strong>Detailed Overview</strong><br>{detailed_summary.strip()}</div>',
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("### Learn")
+    for section in topic.get("sections", []):
+        st.markdown(f"#### {section['title']}")
+        st.markdown(section["explanation"])
+
+    theorems = topic.get("theorems")
+    if isinstance(theorems, list) and theorems:
+        st.markdown("#### 📐 Theorems, Rules & Formulas")
+        for theorem in theorems:
+            if not isinstance(theorem, dict):
+                continue
+            with st.container(border=True):
+                st.markdown(f"**{theorem.get('name', 'Key Theorem')}**")
+                if theorem.get("statement"):
+                    st.write(theorem["statement"])
+                if theorem.get("formula_latex"):
+                    st.latex(theorem["formula_latex"])
+                if theorem.get("intuition"):
+                    st.caption(f"Intuition & when to use: {theorem['intuition']}")
+
+    examples = topic.get("worked_examples")
+    if isinstance(examples, list) and examples:
+        st.markdown("#### 🧮 Worked Examples & Question Explanations")
+        for idx, example in enumerate(examples, start=1):
+            if not isinstance(example, dict):
+                continue
+            with st.container(border=True):
+                st.markdown(f"**Example {idx}:** {example.get('problem', '')}")
+                for step_num, step in enumerate(example.get("steps") or [], start=1):
+                    st.markdown(f"{step_num}. {step}")
+                if example.get("final_answer"):
+                    st.success(f"Final Answer: {example['final_answer']}")
+
+
+def _build_flashcards(lesson: dict[str, Any]) -> list[dict[str, str]]:
+    cards: list[dict[str, str]] = []
+    for topic in lesson.get("topics", []):
+        if not isinstance(topic, dict):
+            continue
+        topic_title = topic.get("title", "Topic")
+        for theorem in topic.get("theorems") or []:
+            if isinstance(theorem, dict) and (theorem.get("statement") or theorem.get("formula_latex")):
+                back = "\n\n".join(
+                    part
+                    for part in (
+                        theorem.get("statement", ""),
+                        f"$${theorem['formula_latex']}$$" if theorem.get("formula_latex") else "",
+                        theorem.get("intuition", ""),
+                    )
+                    if part
+                )
+                cards.append(
+                    {
+                        "tag": f"{topic_title} · Theorem",
+                        "front": theorem.get("name", "Key Theorem"),
+                        "back": back,
+                    }
+                )
+        for section in topic.get("sections") or []:
+            if isinstance(section, dict) and section.get("explanation"):
+                cards.append(
+                    {
+                        "tag": f"{topic_title} · Concept",
+                        "front": section.get("title", "Concept"),
+                        "back": section["explanation"],
+                    }
+                )
+        for q in topic.get("quiz") or []:
+            if isinstance(q, dict) and q.get("choices"):
+                ans = q["choices"][q["answer_index"]]
+                cards.append(
+                    {
+                        "tag": f"{topic_title} · Quiz Recall",
+                        "front": q.get("question", ""),
+                        "back": f"**Answer:** {ans}\n\n{q.get('explanation', '')}",
+                    }
+                )
+    return cards
+
+
+def _render_flashcards(lesson: dict[str, Any]) -> None:
+    cards = _build_flashcards(lesson)
+    if not cards:
+        st.info("Build a lesson first to unlock instant flashcards.")
+        return
+    session_id = lesson.get("session_id", "lesson")
+    idx_key = f"flashcard-idx-{session_id}"
+    flip_key = f"flashcard-flip-{session_id}"
+    current_idx = int(st.session_state.get(idx_key, 0)) % len(cards)
+    flipped = bool(st.session_state.get(flip_key, False))
+    card = cards[current_idx]
+
+    st.caption(f"Card {current_idx + 1} of {len(cards)} · {card['tag']}")
+    with st.container(border=True):
+        st.markdown(f"#### {'Answer & Explanation' if flipped else 'Prompt / Concept'}")
+        st.markdown(card["back"] if flipped else card["front"])
+
+    c1, c2, c3 = st.columns(3)
+    if c1.button("⬅️ Previous", key=f"fc-prev-{session_id}", use_container_width=True):
+        st.session_state[idx_key] = (current_idx - 1) % len(cards)
+        st.session_state[flip_key] = False
+        st.rerun()
+    if c2.button(
+        "🔄 Show Question" if flipped else "✨ Reveal Answer",
+        type="primary",
+        key=f"fc-flip-{session_id}",
+        use_container_width=True,
+    ):
+        st.session_state[flip_key] = not flipped
+        st.rerun()
+    if c3.button("Next ➡️", key=f"fc-next-{session_id}", use_container_width=True):
+        st.session_state[idx_key] = (current_idx + 1) % len(cards)
+        st.session_state[flip_key] = False
+        st.rerun()
+
+
+def _render_pdf_chat(
+    lesson: dict[str, Any],
+    store: SupabaseStore | None,
+) -> None:
+    st.markdown("### 💬 Ask AI Tutor")
+    st.caption(
+        "Ask doubts, request simpler analogies, step-by-step proofs, or extra practice questions from this PDF."
+    )
+    history = lesson.get("chat_history")
+    if not isinstance(history, list):
+        history = []
+
+    quick_prompts = [
+        "Summarize the hardest theorem in simple words",
+        "Walk me through a solved example step by step",
+        "What are the 3 most exam-important concepts here?",
+    ]
+    qcols = st.columns(len(quick_prompts))
+    queued_prompt: str | None = None
+    for idx, (col, prompt_text) in enumerate(zip(qcols, quick_prompts)):
+        if col.button(
+            prompt_text,
+            key=f"chat-chip-{lesson.get('session_id', 's')}-{idx}",
+            use_container_width=True,
+        ):
+            queued_prompt = prompt_text
+
+    for turn in history:
+        if not isinstance(turn, dict):
+            continue
+        role = "assistant" if turn.get("role") == "assistant" else "user"
+        with st.chat_message(role):
+            st.markdown(turn.get("content", ""))
+
+    user_question = st.chat_input(
+        "Ask anything about this PDF, theorem, or quiz question...",
+        key=f"pdf-chat-input-{lesson.get('session_id', 's')}",
+    )
+    prompt_to_send = queued_prompt or user_question
+    if not prompt_to_send:
+        return
+
+    source_text = ""
+    doc_id = lesson.get("document_id")
+    cache = st.session_state.get("pdf_text_cache", {})
+    if doc_id and isinstance(cache, dict) and isinstance(cache.get(doc_id), str):
+        source_text = cache[doc_id]
+    elif doc_id and store is not None:
+        try:
+            doc = store.get_document(doc_id)
+            if doc:
+                source_text = get_pdf_text_for_document(doc, store)
+        except (SupabaseError, StudyContentError):
+            source_text = ""
+
+    try:
+        client, model = _client_and_model()
+        with st.spinner("Tutor is thinking..."):
+            reply = answer_pdf_question(
+                client=client,
+                model=model,
+                question=prompt_to_send,
+                source_text=source_text,
+                lesson=lesson,
+                chat_history=history,
+            )
+    except (StudyContentError, ModelServiceError) as exc:
+        st.error(str(exc))
+        return
+
+    updated_lesson = copy.deepcopy(lesson)
+    updated_history = list(updated_lesson.get("chat_history") or [])
+    updated_history.append({"role": "user", "content": prompt_to_send})
+    updated_history.append({"role": "assistant", "content": reply})
+    updated_lesson["chat_history"] = updated_history[-30:]
+    if _commit_lesson(lesson, updated_lesson, store):
+        st.rerun()
+
+
 def _render_lesson(
     lesson: dict[str, Any],
     store: SupabaseStore | None,
@@ -543,9 +926,7 @@ def _render_lesson(
                 f"Topic {topic_index + 1}: {topic['title']}",
                 expanded=topic_index == 0,
             ):
-                for section in topic["sections"]:
-                    st.markdown(f"#### {section['title']}")
-                    st.markdown(section["explanation"])
+                _render_topic_details(topic)
         _render_quest_challenge(lesson, store)
         return
 
@@ -565,20 +946,25 @@ def _render_lesson(
             _render_revision_practice(lesson, store)
         return
 
-    for topic_index, topic in enumerate(lesson["topics"]):
-        with st.expander(
-            f"Topic {topic_index + 1}: {topic['title']}",
-            expanded=topic_index == 0,
-        ):
-            if quest_mode == "explore":
-                st.markdown("### Learn")
-                for section in topic["sections"]:
-                    st.markdown(f"#### {section['title']}")
-                    st.markdown(section["explanation"])
-            _render_quiz(lesson, topic_index, topic, store)
+    learn_tab, chat_tab, flash_tab = st.tabs(
+        ["📖 Topics, Theorems & Quiz", "💬 Ask AI Tutor", "🃏 Flashcards"]
+    )
+    with learn_tab:
+        for topic_index, topic in enumerate(lesson["topics"]):
+            with st.expander(
+                f"Topic {topic_index + 1}: {topic['title']}",
+                expanded=topic_index == 0,
+            ):
+                if quest_mode == "explore":
+                    _render_topic_details(topic)
+                _render_quiz(lesson, topic_index, topic, store)
 
-    if answered_questions == total_questions and quest_mode == "explore":
-        _render_revision_practice(lesson, store)
+        if answered_questions == total_questions and quest_mode == "explore":
+            _render_revision_practice(lesson, store)
+    with chat_tab:
+        _render_pdf_chat(lesson, store)
+    with flash_tab:
+        _render_flashcards(lesson)
 
 
 def _build_lesson_from_pdf(
@@ -618,6 +1004,8 @@ def _build_lesson_from_pdf(
                 }
             )
             st.session_state["pdf_tutor_document_id"] = document_id
+        if document_id:
+            st.session_state.setdefault("pdf_text_cache", {})[document_id] = pdf_text
         guide = generate_study_guide(
             client=client,
             model=model,
@@ -658,6 +1046,8 @@ def _build_lesson_from_pdf(
         "review_answers": {},
         "review_skipped": {},
         "quest_answers": {},
+        "chat_history": [],
+        "cram_answers": {},
     }
     if document_id:
         lesson["document_id"] = document_id
@@ -696,6 +1086,8 @@ def _restore_lesson(
     lesson.setdefault("review_skipped", {})
     lesson.setdefault("topic_name", document.get("topic_name", ""))
     lesson.setdefault("quest_answers", {})
+    lesson.setdefault("chat_history", [])
+    lesson.setdefault("cram_answers", {})
     return lesson
 
 
@@ -705,9 +1097,10 @@ def render_pdf_tutor(store: SupabaseStore | None = None) -> None:
         unsafe_allow_html=True,
     )
     st.write(
-        "Upload a text-based PDF to turn its key ideas into simple-English lessons "
-        "and topic quizzes."
+        "Upload a text-based PDF to get detailed topic summaries, theorems, solved examples, "
+        "interactive AI Q&A, flashcards, and topic quizzes."
     )
+    render_ai_engine_settings()
     provider = _setting("STUDYQUEST_AI_PROVIDER", "gemini").lower()
     if provider == "ollama":
         st.info(

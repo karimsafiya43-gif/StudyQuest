@@ -445,5 +445,104 @@ class PDFTutorSettingsTests(unittest.TestCase):
         self.assertEqual(lesson, {"document_id": "doc-1", "answers": {}})
 
 
+class StudyEngineV2Tests(unittest.TestCase):
+    def test_guide_generation_preserves_theorems_and_worked_examples(self):
+        payload = valid_guide_payload()
+        payload["topics"][0]["detailed_summary"] = "Plants turn light into sugar."
+        payload["topics"][0]["theorems"] = [
+            {
+                "name": "Photosynthesis Equation",
+                "statement": "Carbon dioxide and water produce glucose and oxygen.",
+                "formula_latex": "6CO_2 + 6H_2O \\rightarrow C_6H_{12}O_6 + 6O_2",
+                "intuition": "Sunlight powers the bond rearrangement.",
+            }
+        ]
+        payload["topics"][0]["worked_examples"] = [
+            {
+                "problem": "How many CO2 molecules form one glucose molecule?",
+                "steps": ["Check the balanced equation.", "Coefficient of CO2 is 6."],
+                "final_answer": "6 molecules",
+            }
+        ]
+        client = FakeClient(json.dumps(payload))
+
+        guide = generate_study_guide(client, "test-model", "[Page 1]\nPhotosynthesis.")
+
+        topic = guide["topics"][0]
+        self.assertEqual(topic["detailed_summary"], "Plants turn light into sugar.")
+        self.assertEqual(topic["theorems"][0]["name"], "Photosynthesis Equation")
+        self.assertEqual(topic["worked_examples"][0]["final_answer"], "6 molecules")
+
+    def test_answer_pdf_question_uses_relevant_chunks(self):
+        from study_engine import answer_pdf_question
+
+        client = FakeClient(json.dumps({"answer": "Eigenvalues satisfy det(A - λI) = 0 [Page 2]."}))
+        answer = answer_pdf_question(
+            client,
+            "test-model",
+            "How do I find eigenvalues?",
+            source_text="[Page 2]\nSolve det(A - lambda I) = 0 for eigenvalues.",
+        )
+
+        self.assertIn("det(A", answer)
+
+    def test_generate_cram_kit_validates_all_sections(self):
+        from study_engine import generate_cram_kit
+
+        cram_payload = {
+            "headline": "6-Hour Linear Algebra Survival",
+            "time_plan": [{"slot": "Hour 1-2", "focus": "Eigenvalues", "goal": "Solve 3x3 cases"}],
+            "high_yield_notes": [
+                {
+                    "topic": "Eigenvalues",
+                    "simple_summary": "Numbers that tell you how much an eigenvector stretches.",
+                    "memory_hook": "Av = lambda v",
+                }
+            ],
+            "formula_sheet": [
+                {
+                    "name": "Characteristic Equation",
+                    "formula_latex": "\\det(A - \\lambda I) = 0",
+                    "when_to_use": "First step in every eigenvalue problem.",
+                }
+            ],
+            "likely_questions": [
+                {
+                    "question": "Find eigenvalues of [[2,0],[0,3]].",
+                    "simple_answer": "Diagonal matrix eigenvalues are 2 and 3.",
+                    "exam_tip": "Shortcut works for any triangular matrix.",
+                }
+            ],
+            "rapid_quiz": [
+                {
+                    "question": "What are the eigenvalues of a diagonal matrix?",
+                    "choices": ["Diagonal entries", "Zero", "Trace only", "Determinant only"],
+                    "answer_index": 0,
+                    "explanation": "det(D - λI) factors along the diagonal.",
+                    "memory_trick": "Read straight down the main diagonal.",
+                }
+            ],
+        }
+        client = FakeClient(json.dumps(cram_payload))
+
+        kit = generate_cram_kit(client, "test-model", "[Page 1]\nDiagonal matrices.", hours_left=6)
+
+        self.assertEqual(kit["hours_left"], 6)
+        self.assertEqual(len(kit["rapid_quiz"]), 1)
+        self.assertEqual(kit["formula_sheet"][0]["name"], "Characteristic Equation")
+
+    def test_fallback_client_switches_provider_on_error(self):
+        from study_engine import FallbackModelClient, ModelServiceError
+
+        failing = Mock()
+        failing.complete_json.side_effect = ModelServiceError("quota")
+        backup = FakeClient(json.dumps({"ok": True}))
+        client = FallbackModelClient([(failing, "m1"), (backup, "m2")])
+
+        result = client.complete_json("m1", "sys", "usr")
+
+        self.assertEqual(result, {"ok": True})
+
+
 if __name__ == "__main__":
     unittest.main()

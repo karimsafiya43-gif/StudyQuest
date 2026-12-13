@@ -760,3 +760,48 @@ class SupabaseStore:
         ):
             raise SupabaseError("Your answer couldn't be saved. Please try again.")
         return response
+
+    def log_study_session(
+        self,
+        mode: str,
+        minutes: int,
+        document_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        user = self.session.get("user") if self.session else None
+        if not isinstance(user, dict) or not isinstance(user.get("id"), str):
+            return None
+        minutes = max(1, min(int(minutes), 720))
+        payload: dict[str, Any] = {
+            "user_id": user["id"],
+            "mode": (mode.strip() or "Pomodoro")[:60],
+            "minutes": minutes,
+        }
+        if document_id:
+            payload["document_id"] = document_id
+        try:
+            rows = self._request(
+                "POST",
+                "/rest/v1/study_sessions?select=id,mode,minutes,document_id,created_at",
+                payload,
+                extra_headers={"Prefer": "return=representation"},
+            )
+            return rows[0] if isinstance(rows, list) and rows else None
+        except SupabaseError:
+            return None
+
+    def list_study_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        user = self.session.get("user") if self.session else None
+        if not isinstance(user, dict) or not isinstance(user.get("id"), str):
+            return []
+        query = urlencode(
+            {
+                "select": "id,mode,minutes,document_id,created_at",
+                "order": "created_at.desc",
+                "limit": max(1, min(int(limit), 200)),
+            }
+        )
+        try:
+            rows = self._request("GET", f"/rest/v1/study_sessions?{query}")
+            return rows if isinstance(rows, list) else []
+        except SupabaseError:
+            return []

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import html
 import random
 import textwrap
@@ -9,8 +10,23 @@ from typing import Any
 
 import streamlit as st
 
-from pdf_tutor import render_pdf_tutor
-from study_engine import SUBJECT_CATEGORIES, StudyContentError
+from pdf_tutor import (
+    _client_and_model,
+    _commit_lesson,
+    _restore_lesson,
+    _save_guest_lesson,
+    get_pdf_text_for_document,
+    render_ai_engine_settings,
+    render_pdf_tutor,
+)
+from study_engine import (
+    SUBJECT_CATEGORIES,
+    ModelServiceError,
+    StudyContentError,
+    answer_pdf_question,
+    extract_pdf_text,
+    generate_cram_kit,
+)
 from study_storage import (
     MAX_PDF_BYTES,
     MAX_SUBJECT_NAME_LENGTH,
@@ -315,663 +331,701 @@ PDF_BRUSH_CANVAS = st.components.v2.component(
     """,
 )
 
+STUDY_TIMER_WIDGET = st.components.v2.component(
+    "studyquest.study_timer",
+    html='<div class="sq-timer-root"></div>',
+    css="""
+        .sq-timer-root {
+            box-sizing: border-box;
+            padding: 1rem 1.15rem;
+            border-radius: 16px;
+            border: 1px solid var(--sq-t-border, #dedbe8);
+            background: var(--sq-t-surface, #ffffff);
+            color: var(--sq-t-ink, #171522);
+            font-family: "DM Sans", "Segoe UI", sans-serif;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.08);
+        }
+        .sq-timer-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: .75rem;
+        }
+        .sq-timer-clock {
+            font-family: "JetBrains Mono", ui-monospace, monospace;
+            font-size: 2.05rem;
+            font-weight: 800;
+            letter-spacing: .04em;
+            color: var(--sq-t-accent, #7256d8);
+        }
+        .sq-timer-mode-badge {
+            font-size: .74rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: .1em;
+            color: var(--sq-t-muted, #69647a);
+        }
+        .sq-timer-presets, .sq-timer-controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .45rem;
+            margin-top: .7rem;
+            align-items: center;
+        }
+        .sq-timer-btn {
+            padding: .42rem .8rem;
+            border-radius: 999px;
+            border: 1px solid var(--sq-t-border, #cfc8df);
+            background: var(--sq-t-soft, #f3f0ff);
+            color: var(--sq-t-ink, #171522);
+            font: 600 .8rem/1.2 inherit;
+            cursor: pointer;
+            transition: transform .12s ease, filter .12s ease;
+        }
+        .sq-timer-btn:hover { filter: brightness(.95); transform: translateY(-1px); }
+        .sq-timer-btn[data-primary="true"] {
+            background: var(--sq-t-accent, #7256d8);
+            color: var(--sq-t-btn-text, #ffffff);
+            border-color: transparent;
+        }
+        .sq-timer-btn[data-active="true"] {
+            outline: 2px solid var(--sq-t-accent, #7256d8);
+            outline-offset: 1px;
+        }
+        .sq-timer-custom {
+            width: 68px;
+            padding: .36rem .5rem;
+            border-radius: 999px;
+            border: 1px solid var(--sq-t-border, #cfc8df);
+            background: var(--sq-t-bg, #ffffff);
+            color: var(--sq-t-ink, #171522);
+            font: 600 .8rem/1.2 inherit;
+            text-align: center;
+        }
+        .sq-timer-progress {
+            margin-top: .75rem;
+            height: 6px;
+            width: 100%;
+            border-radius: 999px;
+            background: var(--sq-t-soft, #ece8f8);
+            overflow: hidden;
+        }
+        .sq-timer-progress-fill {
+            height: 100%;
+            width: 0%;
+            background: var(--sq-t-accent, #7256d8);
+            transition: width .35s linear;
+        }
+        .sq-timer-status {
+            margin-top: .45rem;
+            font-size: .78rem;
+            color: var(--sq-t-muted, #69647a);
+        }
+    """,
+    js="""
+        export default function(component) {
+            const { data, parentElement, setTriggerValue } = component;
+            const root = parentElement.querySelector(".sq-timer-root");
+            if (!root) return;
+
+            root.style.setProperty("--sq-t-surface", data.surface || "#ffffff");
+            root.style.setProperty("--sq-t-bg", data.bg || "#f7f7fa");
+            root.style.setProperty("--sq-t-ink", data.ink || "#171522");
+            root.style.setProperty("--sq-t-muted", data.muted || "#69647a");
+            root.style.setProperty("--sq-t-accent", data.accent || "#7256d8");
+            root.style.setProperty("--sq-t-soft", data.soft || "#eeeaff");
+            root.style.setProperty("--sq-t-border", data.border || "#dedbe8");
+            root.style.setProperty("--sq-t-btn-text", data.btnText || "#ffffff");
+
+            if (root.dataset.initialized === "true") return;
+            root.dataset.initialized = "true";
+
+            const presets = [
+                ["Pomodoro", 25],
+                ["All-Nighter", 45],
+                ["Deep Work", 50],
+                ["Quick Recall", 15]
+            ];
+            let activeMode = "Pomodoro";
+            let plannedMinutes = 25;
+            let totalSeconds = 25 * 60;
+            let remainingSeconds = 25 * 60;
+            let running = false;
+            let intervalId = null;
+
+            root.innerHTML = `
+                <div class="sq-timer-top">
+                    <div>
+                        <div class="sq-timer-mode-badge" data-role="badge"></div>
+                        <div class="sq-timer-clock" data-role="clock">25:00</div>
+                    </div>
+                    <div class="sq-timer-controls">
+                        <button type="button" class="sq-timer-btn" data-primary="true" data-action="toggle">Start</button>
+                        <button type="button" class="sq-timer-btn" data-action="add5">+5m</button>
+                        <button type="button" class="sq-timer-btn" data-action="reset">Reset</button>
+                        <button type="button" class="sq-timer-btn" data-action="log">Log Studied Time</button>
+                    </div>
+                </div>
+                <div class="sq-timer-presets" data-role="presets"></div>
+                <div class="sq-timer-progress"><div class="sq-timer-progress-fill" data-role="fill"></div></div>
+                <div class="sq-timer-status" data-role="status">Pick a focus sprint and press Start — sessions log straight to your Progress.</div>
+            `;
+
+            const badgeEl = root.querySelector('[data-role="badge"]');
+            const clockEl = root.querySelector('[data-role="clock"]');
+            const fillEl = root.querySelector('[data-role="fill"]');
+            const statusEl = root.querySelector('[data-role="status"]');
+            const toggleBtn = root.querySelector('[data-action="toggle"]');
+            const presetsWrap = root.querySelector('[data-role="presets"]');
+
+            const chime = () => {
+                try {
+                    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = "sine";
+                    osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+                    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.25);
+                    gain.gain.setValueAtTime(0.15, ctx.currentTime);
+                    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.7);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start();
+                    osc.stop(ctx.currentTime + 0.75);
+                } catch (_err) {}
+            };
+
+            const fmt = (sec) => {
+                const m = Math.floor(sec / 60);
+                const s = sec % 60;
+                return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+            };
+
+            const render = () => {
+                badgeEl.textContent = `${activeMode} · ${plannedMinutes} min sprint`;
+                clockEl.textContent = fmt(remainingSeconds);
+                toggleBtn.textContent = running ? "Pause" : "Start";
+                const done = totalSeconds > 0 ? ((totalSeconds - remainingSeconds) / totalSeconds) * 100 : 0;
+                fillEl.style.width = `${Math.max(0, Math.min(100, done))}%`;
+                for (const btn of presetsWrap.querySelectorAll("[data-preset]")) {
+                    btn.dataset.active = String(btn.dataset.preset === activeMode);
+                }
+            };
+
+            const stopTimer = () => {
+                if (intervalId) {
+                    clearInterval(intervalId);
+                    intervalId = null;
+                }
+                running = false;
+            };
+
+            const emitLog = (minutesToLog, reason) => {
+                const safeMinutes = Math.max(1, Math.round(minutesToLog));
+                setTriggerValue("session_logged", {
+                    id: crypto.randomUUID(),
+                    mode: activeMode,
+                    minutes: safeMinutes,
+                    reason
+                });
+                statusEl.textContent = `Saved ${safeMinutes} min (${activeMode}) to your study log!`;
+            };
+
+            presets.forEach(([label, mins]) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "sq-timer-btn";
+                btn.dataset.preset = label;
+                btn.textContent = `${mins}m ${label}`;
+                btn.addEventListener("click", () => {
+                    stopTimer();
+                    activeMode = label;
+                    plannedMinutes = mins;
+                    totalSeconds = mins * 60;
+                    remainingSeconds = totalSeconds;
+                    statusEl.textContent = `Ready for a ${mins}-minute ${label} session.`;
+                    render();
+                });
+                presetsWrap.appendChild(btn);
+            });
+
+            const customInput = document.createElement("input");
+            customInput.type = "number";
+            customInput.min = "1";
+            customInput.max = "240";
+            customInput.value = "30";
+            customInput.className = "sq-timer-custom";
+            customInput.title = "Custom minutes";
+            const customBtn = document.createElement("button");
+            customBtn.type = "button";
+            customBtn.className = "sq-timer-btn";
+            customBtn.textContent = "Set Custom";
+            customBtn.addEventListener("click", () => {
+                const mins = Math.max(1, Math.min(240, Number(customInput.value) || 30));
+                stopTimer();
+                activeMode = "Custom Sprint";
+                plannedMinutes = mins;
+                totalSeconds = mins * 60;
+                remainingSeconds = totalSeconds;
+                statusEl.textContent = `Custom ${mins}-minute timer ready.`;
+                render();
+            });
+            presetsWrap.append(customInput, customBtn);
+
+            toggleBtn.addEventListener("click", () => {
+                if (running) {
+                    stopTimer();
+                    statusEl.textContent = "Timer paused.";
+                    render();
+                    return;
+                }
+                running = true;
+                statusEl.textContent = "Focus session running — stay locked in!";
+                intervalId = setInterval(() => {
+                    if (remainingSeconds > 0) {
+                        remainingSeconds -= 1;
+                        render();
+                    }
+                    if (remainingSeconds <= 0) {
+                        stopTimer();
+                        chime();
+                        emitLog(plannedMinutes, "completed");
+                        remainingSeconds = totalSeconds;
+                        render();
+                    }
+                }, 1000);
+                render();
+            });
+
+            root.querySelector('[data-action="add5"]').addEventListener("click", () => {
+                plannedMinutes += 5;
+                totalSeconds += 300;
+                remainingSeconds += 300;
+                statusEl.textContent = "Added +5 minutes to this sprint.";
+                render();
+            });
+
+            root.querySelector('[data-action="reset"]').addEventListener("click", () => {
+                stopTimer();
+                remainingSeconds = totalSeconds;
+                statusEl.textContent = "Timer reset.";
+                render();
+            });
+
+            root.querySelector('[data-action="log"]').addEventListener("click", () => {
+                const elapsedMins = Math.max(1, Math.round((totalSeconds - remainingSeconds) / 60));
+                const mins = remainingSeconds === totalSeconds ? plannedMinutes : elapsedMins;
+                stopTimer();
+                remainingSeconds = totalSeconds;
+                emitLog(mins, "manual");
+                render();
+            });
+
+            render();
+        }
+    """,
+)
+
 GAME_THEMES = {
-    "Cosmic": {
-        "page": "#f7f7fa",
-        "glow": "#cbbfff",
-        "accent": "#7256d8",
-        "accent_light": "#eeeaff",
-        "border": "#dedbe8",
-        "hero_start": "#b9a2ff",
-        "hero_end": "#d4efff",
+    "🌸 Aesthetic Pinteresty": {
+        "scheme": "light",
+        "world_badge": "Sunlit Journaling Studio",
+        "world_icon": "🌸",
+        "bg": "#FBF7F2",
+        "bg_grad": "radial-gradient(ellipse at 10% 8%, rgba(216,140,154,.24), transparent 36%), radial-gradient(ellipse at 92% 88%, rgba(132,169,140,.22), transparent 38%), linear-gradient(135deg, #FBF7F2, #F6EFE8)",
+        "surface": "rgba(255, 253, 250, 0.96)",
+        "surface_2": "#F6EDE6",
+        "ink": "#2D2420",
+        "muted": "#75655D",
+        "accent": "#C46D7E",
+        "accent_soft": "#F9E8EC",
+        "accent_2": "#6B8E74",
+        "btn_text": "#FFFFFF",
+        "border": "#E8DCD2",
+        "hero_bg": "radial-gradient(ellipse at 86% 18%, rgba(216,140,154,.26), transparent 32%), radial-gradient(ellipse at 10% 88%, rgba(132,169,140,.24), transparent 34%), linear-gradient(125deg, #FFF7F4, #F3EFE9 55%, #EDF3EE)",
+        "hero_orb": "radial-gradient(circle at 35% 30%, #FFFDF9, #F5C2CC 48%, #B9CEBD 90%)",
+        "heading_font": "'Fraunces', Georgia, serif",
+        "body_font": "'DM Sans', 'Segoe UI', sans-serif",
+        "radius": "20px",
+        "card_shadow": "0 10px 28px rgba(96, 68, 56, 0.08)",
+        "input_bg": "#FFFFFF",
+        "grid_opacity": "0.025",
     },
-    "Forest": {
-        "page": "#f4f8f2",
-        "glow": "#bfdfbf",
-        "accent": "#38845d",
-        "accent_light": "#e6f4ea",
-        "border": "#cfdfd2",
-        "hero_start": "#85c9a1",
-        "hero_end": "#ddf2d9",
+    "❄️ Wintery Cozy Formal": {
+        "scheme": "dark",
+        "world_badge": "Fireside Nordic Library",
+        "world_icon": "❄️",
+        "bg": "#0F1720",
+        "bg_grad": "radial-gradient(ellipse at 14% 10%, rgba(124,196,250,.14), transparent 38%), radial-gradient(ellipse at 88% 90%, rgba(224,164,88,.14), transparent 38%), linear-gradient(145deg, #0E161F, #141E28)",
+        "surface": "rgba(23, 33, 45, 0.94)",
+        "surface_2": "#1D2A38",
+        "ink": "#EDF3F8",
+        "muted": "#A2B5C7",
+        "accent": "#E0A458",
+        "accent_soft": "rgba(224, 164, 88, 0.16)",
+        "accent_2": "#7CC4FA",
+        "btn_text": "#131920",
+        "border": "#2B3D4F",
+        "hero_bg": "radial-gradient(ellipse at 85% 16%, rgba(124,196,250,.22), transparent 32%), radial-gradient(ellipse at 12% 88%, rgba(224,164,88,.2), transparent 35%), linear-gradient(125deg, #162230, #1E2833 60%, #241F1B)",
+        "hero_orb": "radial-gradient(circle at 35% 30%, #FFFFFF, #BAE6FD 42%, #E0A458 92%)",
+        "heading_font": "'Cormorant Garamond', Georgia, serif",
+        "body_font": "'Plus Jakarta Sans', 'Segoe UI', sans-serif",
+        "radius": "14px",
+        "card_shadow": "0 12px 30px rgba(0, 0, 0, 0.35)",
+        "input_bg": "#15202B",
+        "grid_opacity": "0.03",
     },
-    "Ocean": {
-        "page": "#f1f7fb",
-        "glow": "#b7dff1",
-        "accent": "#2979aa",
-        "accent_light": "#e2f1fa",
-        "border": "#cbdde8",
-        "hero_start": "#67b9d1",
-        "hero_end": "#d8f3fb",
+    "🖤 Dark Strict Mode": {
+        "scheme": "dark",
+        "world_badge": "Obsidian Laser Focus",
+        "world_icon": "🖤",
+        "bg": "#090B10",
+        "bg_grad": "radial-gradient(ellipse at 82% 0%, rgba(56,189,248,.10), transparent 40%), linear-gradient(180deg, #090B10, #0C0F17)",
+        "surface": "#11141D",
+        "surface_2": "#161B26",
+        "ink": "#F3F6FC",
+        "muted": "#8E98B0",
+        "accent": "#38BDF8",
+        "accent_soft": "rgba(56, 189, 248, 0.14)",
+        "accent_2": "#94A3B8",
+        "btn_text": "#061018",
+        "border": "#232A3B",
+        "hero_bg": "radial-gradient(ellipse at 88% 14%, rgba(56,189,248,.16), transparent 34%), linear-gradient(130deg, #0E121B, #131824)",
+        "hero_orb": "radial-gradient(circle at 35% 30%, #E0F2FE, #38BDF8 45%, #0F172A 92%)",
+        "heading_font": "'Space Grotesk', 'Segoe UI', sans-serif",
+        "body_font": "'Inter', 'Segoe UI', sans-serif",
+        "radius": "10px",
+        "card_shadow": "0 8px 24px rgba(0, 0, 0, 0.45)",
+        "input_bg": "#0D1018",
+        "grid_opacity": "0.045",
     },
-    "Sunset": {
-        "page": "#fff7f1",
-        "glow": "#ffdbbe",
-        "accent": "#c06450",
-        "accent_light": "#ffede3",
-        "border": "#ead8cf",
-        "hero_start": "#ffbb85",
-        "hero_end": "#ffe5b5",
+    "🎉 Light Mode Fun": {
+        "scheme": "light",
+        "world_badge": "Arcade Pop Quest",
+        "world_icon": "🎉",
+        "bg": "#FFFDF5",
+        "bg_grad": "radial-gradient(ellipse at 10% 10%, rgba(167,139,250,.22), transparent 34%), radial-gradient(ellipse at 92% 85%, rgba(52,211,153,.20), transparent 36%), linear-gradient(135deg, #FFFDF5, #F6F4FF)",
+        "surface": "#FFFFFF",
+        "surface_2": "#F4F0FF",
+        "ink": "#1E1B4B",
+        "muted": "#5B5780",
+        "accent": "#7C3AED",
+        "accent_soft": "#EDE9FE",
+        "accent_2": "#10B981",
+        "btn_text": "#FFFFFF",
+        "border": "#DDD6FE",
+        "hero_bg": "radial-gradient(ellipse at 84% 16%, rgba(52,211,153,.32), transparent 30%), radial-gradient(ellipse at 8% 90%, rgba(251,191,36,.32), transparent 34%), linear-gradient(120deg, #EDE9FE, #E0F2FE 55%, #FEF3C7)",
+        "hero_orb": "radial-gradient(circle at 35% 30%, #FFFFFF, #FDE047 40%, #8B5CF6 85%)",
+        "heading_font": "'Fredoka', 'Segoe UI', sans-serif",
+        "body_font": "'DM Sans', 'Segoe UI', sans-serif",
+        "radius": "22px",
+        "card_shadow": "0 8px 0 rgba(124, 58, 237, 0.08), 0 12px 24px rgba(30, 27, 75, 0.07)",
+        "input_bg": "#FFFFFF",
+        "grid_opacity": "0.03",
     },
-}
-st.session_state.setdefault("game_theme", "Cosmic")
-active_theme = st.session_state.get("game_theme", "Cosmic")
-if active_theme not in GAME_THEMES:
-    active_theme = "Cosmic"
-theme_tokens = {
-    f"__{name.upper()}__": color
-    for name, color in GAME_THEMES[active_theme].items()
 }
 
-st.markdown(
-    """
-    <style>
-    :root {
-        color-scheme: dark;
-        --bg: #07060a;
-        --card: rgba(24, 20, 32, .88);
-        --card2: rgba(34, 28, 46, .96);
-        --line: #453922;
-        --ink: #f3eee2;
-        --muted: #b6ad9a;
-        --gold: #e8c36a;
-        --gold2: #a8791f;
-        --violet: #c9a2ff;
-        --red: #ff7b82;
-        --foil: linear-gradient(110deg, #a8791f 0%, #f7e3a1 28%, #e8c36a 45%, #fff3c4 55%, #c99a35 75%, #a8791f 100%);
-    }
-    html, body, [class*="css"] {
-        font-family: 'Rajdhani', 'Segoe UI', sans-serif;
-        color: var(--ink);
-        font-size: 1.03rem;
-    }
-    .stApp {
-        color: var(--ink);
-        background:
-            radial-gradient(900px 500px at 85% -10%, #2a1f4a 0%, transparent 60%),
-            radial-gradient(800px 500px at -5% 105%, #3a2a0c 0%, transparent 55%),
-            var(--bg);
-    }
-    .stApp:before {
-        content: "";
-        position: fixed;
-        inset: 0;
-        pointer-events: none;
-        opacity: .035;
-        background-image: repeating-linear-gradient(0deg, #fff 0 1px, transparent 1px 3px);
-    }
-    [data-testid="stHeader"] { background: transparent; }
-    [data-testid="stToolbar"] { right: 1rem; }
-    [data-testid="stSidebar"] {
-        color: var(--ink);
-        background: linear-gradient(180deg, #0d0b12, #120e0a);
-        border-right: 1px solid var(--gold2);
-    }
-    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
-    [data-testid="stSidebar"] label,
-    [data-testid="stSidebar"] label p { color: var(--ink) !important; }
-    [data-testid="stSidebar"] [role="radiogroup"] label {
-        padding: .65rem .9rem;
-        border: 1px solid transparent;
-        border-radius: 4px;
-    }
-    [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
-        background: linear-gradient(90deg, #e8c36a22, transparent);
-        border-left: 3px solid var(--gold);
-        border-radius: 0;
-    }
-    [data-testid="stSidebar"] [role="radiogroup"] label p {
-        font-weight: 700;
-        letter-spacing: .08em;
-    }
-    .block-container { max-width: 1440px; padding: 1.7rem 2.5rem 3rem; }
-    h1, h2, h3 {
-        font-family: 'Cinzel', Georgia, serif !important;
-        font-weight: 900 !important;
-        letter-spacing: .035em;
-        line-height: 1.3 !important;
-        color: #f3d982 !important;
-    }
-    h1 { font-size: 2.15rem !important; }
-    h2 { font-size: 1.5rem !important; }
-    h3 { font-size: 1.12rem !important; }
-    p, label, [data-testid="stMarkdownContainer"], [data-testid="stCaptionContainer"] {
-        color: var(--ink);
-    }
-    [data-testid="stCaptionContainer"] { color: var(--muted) !important; }
-    .brand {
-        font-family: 'Cinzel', Georgia, serif;
-        font-size: 1.25rem;
-        font-weight: 900;
-        letter-spacing: .1em;
-        color: var(--gold);
-    }
-    .sidebar-caption { color: var(--muted); margin: .25rem 0 1.2rem; }
-    .eyebrow {
-        color: var(--gold);
-        font-family: 'Orbitron', sans-serif;
-        font-size: .62rem;
-        letter-spacing: .22em;
-        margin: .35rem 0 .45rem;
-        text-transform: uppercase;
-    }
-    .sub { color: var(--muted); margin: -.15rem 0 1.1rem; }
-    .quest-hero, .fantasy-panel {
-        position: relative;
-        overflow: hidden;
-        border: 1px solid var(--gold2);
-        border-radius: 8px;
-        background:
-            radial-gradient(ellipse at 87% 14%, #8f6dd533, transparent 29%),
-            radial-gradient(ellipse at 8% 96%, #c2922822, transparent 34%),
-            linear-gradient(120deg, #17111f, #241d12 75%);
-        box-shadow: inset 0 0 55px #e8c36a12, 0 10px 36px #0008;
-    }
-    .quest-hero { padding: 1.5rem 1.7rem; margin: .3rem 0 1.3rem; }
-    .quest-hero:after {
-        content: "✦";
-        position: absolute;
-        right: 2rem;
-        top: -.5rem;
-        color: #e8c36a19;
-        font-size: 7rem;
-        pointer-events: none;
-    }
-    .quest-kicker {
-        position: relative;
-        z-index: 1;
-        color: #f2d783;
-        font-family: 'Orbitron', sans-serif;
-        font-size: .62rem;
-        letter-spacing: .22em;
-        text-transform: uppercase;
-    }
-    .quest-heading {
-        position: relative;
-        z-index: 1;
-        margin: .45rem 0 .25rem;
-        color: #fff0bf;
-        font-family: 'Cinzel', Georgia, serif;
-        font-size: 1.75rem;
-        font-weight: 900;
-        letter-spacing: .04em;
-    }
-    .quest-hero p { position: relative; z-index: 1; max-width: 68%; color: #e5dfd3; margin: 0; }
-    .stat-card {
-        min-height: 125px;
-        padding: 1rem 1.1rem;
-        border: 1px solid var(--gold2);
-        border-radius: 6px;
-        background: var(--card);
-        box-shadow: inset 0 0 26px #e8c36a0b, 0 6px 20px #0005;
-    }
-    .stat-icon { font-size: 1.35rem; }
-    .stat-value { color: var(--gold); font-family: 'Orbitron', sans-serif; font-size: 1.45rem; font-weight: 700; margin: .4rem 0; }
-    .stat-label { color: var(--muted); font-size: .82rem; letter-spacing: .07em; text-transform: uppercase; }
-    .stat-note { color: #ecd99c; font-size: .78rem; }
-    .level-up-banner {
-        padding: 1rem 1.25rem;
-        margin: .6rem 0 1rem;
-        border: 2px solid #f3c969;
-        border-radius: 10px;
-        color: #fff2c2;
-        background: linear-gradient(110deg, #3b2b0d, #36224c, #183d46);
-        font-size: 1.15rem;
-        font-weight: 900;
-        text-align: center;
-        animation: level-up-pop .7s cubic-bezier(.18,.8,.25,1.3);
-        box-shadow: 0 8px 26px #e8c36a22;
-    }
-    @keyframes level-up-pop {
-        0% { opacity: 0; transform: scale(.78) translateY(14px); }
-        70% { opacity: 1; transform: scale(1.04) translateY(-2px); }
-        100% { transform: scale(1) translateY(0); }
-    }
-    @keyframes gold-sheen { to { background-position: -250% 0; } }
-    [data-testid="stVerticalBlockBorderWrapper"] {
-        background: var(--card) !important;
-        border: 1px solid var(--line) !important;
-        border-radius: 7px !important;
-        box-shadow: inset 0 0 25px #e8c36a08;
-    }
-    [data-testid="stAlert"] {
-        background: var(--card2);
-        border: 1px solid var(--gold2);
-        border-radius: 5px;
-    }
-    [data-testid="stProgressBar"] > div > div {
-        background: var(--foil) !important;
-        background-size: 200% 100% !important;
-    }
-    .stButton > button {
-        border: 1px solid #c99a35;
-        border-radius: 4px;
-        color: #211806;
-        background: var(--foil);
-        background-size: 200% 100%;
-        font-family: 'Orbitron', sans-serif;
-        font-size: .69rem;
-        font-weight: 700;
-        letter-spacing: .08em;
-        transition: .2s ease;
-    }
-    .stButton > button:hover {
-        background-position: 100% 0;
-        border-color: #fff3c4;
-        color: #160f04;
-        box-shadow: 0 0 18px #e8c36a55;
-        transform: translateY(-1px);
-    }
-    input, textarea, [data-baseweb="select"] > div {
-        color: var(--ink) !important;
-        background-color: #16121c !important;
-        border-color: #6f5728 !important;
-    }
-    [data-baseweb="popover"], [data-baseweb="menu"] {
-        color: var(--ink) !important;
-        background: #1b1721 !important;
-    }
-    [data-testid="stDataFrame"], [data-testid="stTable"] { color: var(--ink); }
-    code { color: #f4d77e !important; }
-    @media (max-width: 800px) {
-        .block-container { padding: 1.2rem 1rem 2rem; }
-        .quest-hero p { max-width: 100%; }
-        .quest-heading { max-width: 82%; font-size: 1.4rem; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-        *, *:before, *:after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
-    }
-    :root {
-        color-scheme: light;
-        --bg: #f7f7fa;
-        --card: rgba(255,255,255,.97);
-        --card2: #f5f2ff;
-        --line: #dedbe8;
-        --ink: #252238;
-        --muted: #69647a;
-        --purple: #7256d8;
-        --purple-light: #eeeaff;
-        --gold: #c39235;
-        --foil: linear-gradient(110deg, #a8791f, #f7e3a1, #e8c36a, #fff3c4, #a8791f);
-    }
-    html, body, [class*="css"] {
-        font-family: "Segoe UI", Arial, sans-serif !important;
-        color: var(--ink);
-        font-size: 15px;
-    }
-    .stApp {
-        color: var(--ink);
-        background-color: #f7f7fa;
-        background-image:
-            radial-gradient(ellipse at 8% 5%, rgba(203,192,255,.3), transparent 34%),
-            linear-gradient(rgba(32,24,55,.035) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(32,24,55,.035) 1px, transparent 1px);
-        background-size: auto, 32px 32px, 32px 32px;
-        background-attachment: fixed;
-    }
-    .stApp p, .stApp label, .stApp small,
-    .stApp [data-testid="stMarkdownContainer"] *,
-    .stApp [data-testid="stWidgetLabel"] *,
-    .stApp [data-testid="stCaptionContainer"] *,
-    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {
-        color: #171522 !important;
-    }
-    [data-testid="stCaptionContainer"] { color: #454154 !important; }
-    [data-testid="stSidebar"] {
-        background: rgba(255,255,255,.97);
-        border-right: 1px solid var(--line);
-    }
-    [data-testid="stSidebar"] [role="radiogroup"] label {
-        padding: .55rem .7rem;
-        border-radius: 12px;
-    }
-    [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
-        background: var(--purple-light);
-        box-shadow: inset 3px 0 0 var(--purple);
-    }
-    [data-testid="stSidebar"] [role="radiogroup"] label p {
-        color: var(--ink) !important;
-        font-weight: 600;
-        letter-spacing: 0;
-    }
-    .brand {
-        font-family: "Segoe UI", Arial, sans-serif;
-        color: var(--ink);
-        font-size: 1.32rem;
-        font-weight: 700;
-        letter-spacing: -.025em;
-    }
-    .sidebar-caption { color: var(--muted); }
-    .eyebrow {
-        color: var(--muted);
-        font-family: "Segoe UI", Arial, sans-serif;
-        font-size: .72rem;
-        font-weight: 700;
-        letter-spacing: .12em;
-    }
-    h1, h2, h3 {
-        font-family: "Segoe UI", Arial, sans-serif !important;
-        color: #171522 !important;
-        font-weight: 700 !important;
-        letter-spacing: -.025em;
-    }
-    .quest-hero {
-        border: 0;
-        border: 1px solid #d9cef8;
-        border-radius: 22px;
-        background:
-            radial-gradient(ellipse at 82% 18%, rgba(138,174,255,.33), transparent 27%),
-            radial-gradient(ellipse at 8% 90%, rgba(235,174,231,.35), transparent 32%),
-            linear-gradient(120deg, #eeeaff, #f8f2ff 58%, #e8f3ff);
-        box-shadow: 0 14px 34px rgba(57,33,95,.12);
-    }
-    .quest-hero:before {
-        content: "";
-        inset: 0;
-        position: absolute;
-        pointer-events: none;
-        background-image:
-            radial-gradient(circle, rgba(75,58,130,.38) 1px, transparent 1.7px),
-            radial-gradient(circle, rgba(89,120,165,.32) 1px, transparent 1.8px),
-            linear-gradient(rgba(75,58,130,.035) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(75,58,130,.035) 1px, transparent 1px);
-        background-size: 73px 61px, 113px 97px, 32px 32px, 32px 32px;
-        background-position: 6px 12px, 27px 38px, 0 0, 0 0;
-        opacity: .5;
-    }
-    .quest-hero:after {
-        content: "";
-        position: absolute;
-        right: 7%;
-        top: 14px;
-        width: 168px;
-        height: 168px;
-        border-radius: 50%;
-        background:
-            radial-gradient(circle at 34% 28%, rgba(255,255,255,.95), transparent 7%),
-            radial-gradient(circle at 38% 34%, #ffe6a5, #ffae72 38%, #a34db5 75%);
-        border: 1px solid rgba(255,255,255,.55);
-        box-shadow: 0 0 0 12px rgba(185,164,255,.12),
-            0 0 45px rgba(132,197,255,.55),
-            inset -22px -20px 32px rgba(31,21,86,.65);
-        animation: quest-float 5s ease-in-out infinite;
-        pointer-events: none;
-    }
-    @keyframes quest-float {
-        0%, 100% { transform: translateY(0); }
-        50% { transform: translateY(-8px); }
-    }
-    .stApp:has(.quest-hero) {
-        background-color: #f5f3ff !important;
-        background-image:
-            radial-gradient(ellipse at 12% 22%, rgba(112,93,220,.12), transparent 35%),
-            radial-gradient(ellipse at 92% 78%, rgba(217,101,193,.12), transparent 33%),
-            linear-gradient(135deg, #f3f6ff, #f8f1ff) !important;
-    }
-    .quest-kicker { color: #e8ddff; font-family: "Segoe UI", Arial, sans-serif; }
-    .stApp .quest-hero .quest-kicker {
-        color: #49347d !important;
-        font-weight: 800;
-    }
-    .stApp .quest-hero .quest-heading {
-        color: #171522 !important;
-        font-family: "Segoe UI", Arial, sans-serif;
-        font-size: 2rem;
-        font-weight: 800;
-        letter-spacing: -.03em;
-    }
-    .stApp .quest-hero p {
-        color: #302c3f !important;
-        max-width: 58%;
-        font-weight: 600;
-    }
-    .stat-card {
-        border-color: var(--line);
-        border-radius: 16px;
-        background: var(--card);
-        box-shadow: 0 6px 20px rgba(34,24,58,.07);
-    }
-    .stat-value { color: var(--purple); font-family: "Segoe UI", Arial, sans-serif; }
-    .stat-label, .stat-note { color: var(--muted); }
-    .level-up-banner {
-        color: #49347d;
-        background: linear-gradient(110deg, #fff5c9, #f8dcff, #d9f6ff);
-        box-shadow: 0 8px 26px rgba(114,86,216,.18);
-    }
-    .fantasy-panel {
-        border: 1px solid var(--line);
-        border-radius: 14px;
-        background: #f1eff8;
-        color: var(--ink);
-    }
-    [data-testid="stVerticalBlockBorderWrapper"] {
-        background: var(--card) !important;
-        border: 1px solid var(--line) !important;
-        border-radius: 16px !important;
-        box-shadow: 0 6px 20px rgba(34,24,58,.07);
-        transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
-    }
-    [data-testid="stVerticalBlockBorderWrapper"]:hover {
-        border-color: #c9bdf1 !important;
-        box-shadow: 0 10px 24px rgba(34,24,58,.11);
-        transform: translateY(-2px);
-    }
-    [data-testid="stAlert"] {
-        background: #f5f2ff;
-        border: 1px solid #ddd6f4;
-        border-radius: 12px;
-    }
-    [data-testid="stProgressBar"] > div > div { background: var(--purple) !important; }
-    [data-testid="stMetric"] {
-        padding: .8rem 1rem;
-        border: 1px solid var(--line);
-        border-radius: 14px;
-        background: rgba(255,255,255,.82);
-        box-shadow: 0 4px 14px rgba(34,24,58,.05);
-    }
-    [data-testid="stMetricLabel"] { color: var(--muted) !important; }
-    [data-testid="stMetricValue"] {
-        color: var(--purple) !important;
-        font-family: "Segoe UI", Arial, sans-serif;
-        font-weight: 700;
-    }
-    [data-testid="stRadio"] label {
-        border-radius: 10px;
-    }
-    .stButton > button {
-        border: 1px solid #b9a9ee;
-        border-radius: 11px;
-        color: #30254f;
-        background: var(--purple-light);
-        font-family: "Segoe UI", Arial, sans-serif;
-        font-size: .88rem;
-        letter-spacing: 0;
-        box-shadow: 0 3px 10px rgba(114,86,216,.08);
-    }
-    .stButton > button[kind="primary"] {
-        border-color: #7256d8;
-        color: #171522;
-        background: linear-gradient(110deg, #e1d9ff, #d7eaff);
-        box-shadow: 0 5px 16px rgba(114,86,216,.24);
-    }
-    .stButton > button:hover {
-        background: #e2dcff;
-        border-color: var(--purple);
-        color: #30254f;
-        box-shadow: 0 0 16px rgba(114,86,216,.17);
-    }
-    .stButton > button[kind="primary"]:hover {
-        border-color: #5f45c0;
-        color: #171522;
-        background: linear-gradient(110deg, #d6ccff, #cce4ff);
-        box-shadow: 0 7px 20px rgba(114,86,216,.3);
-    }
-    .stButton > button:focus-visible {
-        outline: 3px solid rgba(114,86,216,.35);
-        outline-offset: 2px;
-    }
-    input, textarea, [data-baseweb="select"] > div {
-        color: var(--ink) !important;
-        background-color: #fff !important;
-        border-color: #cfc8df !important;
-    }
-    [data-baseweb="popover"], [data-baseweb="menu"] {
-        color: var(--ink) !important;
-        background: #fff !important;
-    }
-    code { color: #49347d !important; }
-    @media (max-width: 800px) {
-        .quest-hero { padding: 1.4rem; }
-        .quest-hero:after { width: 110px; height: 110px; right: -12px; top: 48px; opacity: .25; }
-        .quest-heading { max-width: 76%; font-size: 1.6rem; }
-        .quest-hero p { max-width: 100%; }
-        [data-testid="stVerticalBlockBorderWrapper"]:hover { transform: none; }
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+st.session_state.setdefault("game_theme", "🌸 Aesthetic Pinteresty")
+active_theme = st.session_state.get("game_theme", "🌸 Aesthetic Pinteresty")
+if active_theme not in GAME_THEMES:
+    active_theme = "🌸 Aesthetic Pinteresty"
+theme_cfg = GAME_THEMES[active_theme]
 
 theme_css = """
 <style>
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=DM+Sans:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Fredoka:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap');
+
 :root {
-  --theme-page: __PAGE__;
-  --theme-glow: __GLOW__;
+  color-scheme: __SCHEME__;
+  --sq-bg: __BG__;
+  --sq-surface: __SURFACE__;
+  --sq-surface-2: __SURFACE_2__;
+  --sq-ink: __INK__;
+  --sq-muted: __MUTED__;
+  --sq-accent: __ACCENT__;
+  --sq-accent-soft: __ACCENT_SOFT__;
+  --sq-accent-2: __ACCENT_2__;
+  --sq-btn-text: __BTN_TEXT__;
+  --sq-border: __BORDER__;
+  --sq-radius: __RADIUS__;
+  --sq-shadow: __CARD_SHADOW__;
+  --sq-input-bg: __INPUT_BG__;
+  --sq-heading-font: __HEADING_FONT__;
+  --sq-body-font: __BODY_FONT__;
   --purple: __ACCENT__;
-  --purple-light: __ACCENT_LIGHT__;
-  --line: __BORDER__;
+  --purple-light: __ACCENT_SOFT__;
   --theme-border: __BORDER__;
-  --theme-hero-start: __HERO_START__;
-  --theme-hero-end: __HERO_END__;
 }
+
+html, body, [class*="css"] {
+  font-family: var(--sq-body-font) !important;
+  color: var(--sq-ink);
+  font-size: 15px;
+}
+
 .stApp {
-  background-color: var(--theme-page) !important;
+  color: var(--sq-ink);
+  background-color: var(--sq-bg) !important;
   background-image:
-    radial-gradient(ellipse at 8% 5%, color-mix(in srgb, var(--theme-glow) 45%, transparent), transparent 34%),
-    linear-gradient(rgba(32,24,55,.025) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(32,24,55,.025) 1px, transparent 1px) !important;
+    __BG_GRAD__,
+    linear-gradient(rgba(128,128,160,__GRID_OPACITY__) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(128,128,160,__GRID_OPACITY__) 1px, transparent 1px) !important;
+  background-size: auto, 30px 30px, 30px 30px !important;
+  background-attachment: fixed;
 }
-.stApp:has(.quest-hero) {
-  background-color: var(--theme-page) !important;
-  background-image:
-    radial-gradient(ellipse at 12% 22%, color-mix(in srgb, var(--theme-glow) 48%, transparent), transparent 35%),
-    radial-gradient(ellipse at 92% 78%, color-mix(in srgb, var(--theme-hero-start) 24%, transparent), transparent 33%),
-    linear-gradient(135deg, var(--theme-page), #fff) !important;
+
+[data-testid="stHeader"] { background: transparent; }
+[data-testid="stToolbar"] { right: 1rem; }
+.block-container { max-width: 1440px; padding: 1.6rem 2.4rem 3rem; }
+
+.stApp p, .stApp label, .stApp small, .stApp li,
+.stApp [data-testid="stMarkdownContainer"] *,
+.stApp [data-testid="stWidgetLabel"] *,
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {
+  color: var(--sq-ink) !important;
 }
-.quest-hero {
-  border-color: var(--theme-border) !important;
-  background:
-    radial-gradient(ellipse at 82% 18%, color-mix(in srgb, var(--theme-hero-end) 75%, transparent), transparent 28%),
-    radial-gradient(ellipse at 8% 90%, color-mix(in srgb, var(--theme-hero-start) 35%, transparent), transparent 33%),
-    linear-gradient(120deg, var(--theme-hero-start), var(--theme-hero-end)) !important;
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] * {
+  color: var(--sq-muted) !important;
 }
-.stat-value { color: var(--purple) !important; }
-.stButton > button {
-  border-color: color-mix(in srgb, var(--purple) 38%, white) !important;
-  background: var(--purple-light) !important;
+
+h1, h2, h3, h4 {
+  font-family: var(--sq-heading-font) !important;
+  color: var(--sq-ink) !important;
+  font-weight: 700 !important;
+  letter-spacing: -.02em;
 }
-.stButton > button:hover {
-  border-color: var(--purple) !important;
-  background: color-mix(in srgb, var(--purple-light) 75%, white) !important;
+h1 { font-size: 2.15rem !important; }
+h2 { font-size: 1.48rem !important; }
+h3 { font-size: 1.15rem !important; }
+
+[data-testid="stSidebar"] {
+  background: var(--sq-surface) !important;
+  border-right: 1px solid var(--sq-border) !important;
 }
-.stButton > button[kind="primary"] {
-  border-color: color-mix(in srgb, var(--purple) 55%, white) !important;
-  background: linear-gradient(110deg, var(--purple-light), var(--theme-hero-end)) !important;
+[data-testid="stSidebar"] [role="radiogroup"] { gap: .3rem; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+  padding: .52rem .75rem;
+  border-radius: calc(var(--sq-radius) * 0.65);
+  transition: background .15s ease;
 }
-[data-testid="stProgressBar"] > div > div { background: var(--purple) !important; }
-[data-testid="stVerticalBlockBorderWrapper"] { border-color: var(--line) !important; }
 [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
-  background: var(--purple-light) !important;
+  background: var(--sq-accent-soft) !important;
+  box-shadow: inset 3px 0 0 var(--sq-accent);
 }
-.theme-picker-title {
-  margin: 1.15rem 0 .35rem;
-  color: #454154;
+[data-testid="stSidebar"] [role="radiogroup"] label p {
+  color: var(--sq-ink) !important;
+  font-weight: 600;
+}
+
+.brand {
+  font-family: var(--sq-heading-font);
+  color: var(--sq-ink);
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+.sidebar-caption { color: var(--sq-muted); font-size: .85rem; margin-bottom: .75rem; }
+.eyebrow {
+  color: var(--sq-accent);
   font-size: .72rem;
   font-weight: 800;
-  letter-spacing: .1em;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  margin-bottom: .3rem;
+}
+.theme-picker-title {
+  margin: .95rem 0 .35rem;
+  color: var(--sq-muted);
+  font-size: .72rem;
+  font-weight: 800;
+  letter-spacing: .12em;
   text-transform: uppercase;
 }
-.auth-page-marker { display: none; }
-.stApp:has(.auth-page-marker) {
-  background-image:
-    radial-gradient(ellipse at 9% 12%, color-mix(in srgb, var(--theme-glow) 58%, transparent), transparent 34%),
-    radial-gradient(ellipse at 92% 84%, color-mix(in srgb, var(--theme-hero-start) 30%, transparent), transparent 32%),
-    linear-gradient(135deg, var(--theme-page), #fff) !important;
-}
-.stApp:has(.auth-page-marker) [data-testid="stMainBlockContainer"] {
-  max-width: 850px;
-  padding-top: 2.4rem;
-}
-.stApp:has(.auth-page-marker) .quest-hero {
-  margin-bottom: 1.35rem;
-  padding: 2rem 2.2rem;
-  border: 1px solid var(--theme-border);
-  border-radius: 26px;
-  background:
-    radial-gradient(ellipse at 88% 12%, color-mix(in srgb, var(--theme-hero-end) 78%, transparent), transparent 29%),
-    radial-gradient(ellipse at 8% 95%, color-mix(in srgb, var(--theme-hero-start) 42%, transparent), transparent 34%),
-    linear-gradient(120deg, #fff, var(--purple-light)) !important;
-  box-shadow: 0 16px 38px rgba(48,35,82,.11);
-}
-.stApp:has(.auth-page-marker) .quest-hero:after {
-  opacity: .2;
-  transform: scale(.78);
-  transform-origin: center;
-}
-.stApp:has(.auth-page-marker) [data-testid="stTabs"] {
-  padding: 1rem 1.25rem 1.2rem;
-  border: 1px solid var(--theme-border);
-  border-radius: 22px;
-  background: rgba(255,255,255,.92);
-  box-shadow: 0 12px 30px rgba(48,35,82,.08);
-}
-.stApp:has(.auth-page-marker) [data-testid="stTabs"] [role="tab"] {
-  color: #454154 !important;
+.world-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .3rem .75rem;
+  margin-bottom: .65rem;
+  border-radius: 999px;
+  border: 1px solid var(--sq-border);
+  background: var(--sq-accent-soft);
+  color: var(--sq-ink);
+  font-size: .78rem;
   font-weight: 700;
 }
-.stApp:has(.auth-page-marker) [data-testid="stTabs"] [role="tab"][aria-selected="true"] {
-  color: #171522 !important;
+
+.quest-hero {
+  position: relative;
+  overflow: hidden;
+  padding: 1.65rem 1.85rem;
+  margin: .25rem 0 1.25rem;
+  border: 1px solid var(--sq-border);
+  border-radius: var(--sq-radius);
+  background: __HERO_BG__ !important;
+  box-shadow: var(--sq-shadow);
 }
-.stApp:has(.auth-page-marker) [data-testid="stForm"] {
-  padding: 1rem;
-  border: 1px solid #e8e4f0;
-  border-radius: 16px;
-  background: linear-gradient(145deg, #fff, #fbfaff);
+.quest-hero:after {
+  content: "";
+  position: absolute;
+  right: 5%;
+  top: 14px;
+  width: 146px;
+  height: 146px;
+  border-radius: 50%;
+  background: __HERO_ORB__;
+  opacity: .72;
+  box-shadow: 0 0 36px color-mix(in srgb, var(--sq-accent) 28%, transparent);
+  animation: quest-float 5.5s ease-in-out infinite;
+  pointer-events: none;
 }
-.stApp:has(.auth-page-marker) [data-testid="stTextInput"] label {
-  color: #252238 !important;
-  font-weight: 700;
+@keyframes quest-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-7px); }
 }
-.stApp:has(.auth-page-marker) [data-testid="stTextInput"] input {
-  min-height: 2.9rem;
-  border: 1px solid #cfc8df !important;
-  border-radius: 11px !important;
-  color: #171522 !important;
-  background: #fff !important;
-}
-.stApp:has(.auth-page-marker) [data-testid="stFormSubmitButton"] button {
-  width: 100%;
-  min-height: 2.9rem;
-  border-radius: 12px;
-  color: #171522 !important;
-  font-size: .95rem;
+.quest-kicker {
+  position: relative;
+  z-index: 1;
+  color: var(--sq-accent) !important;
+  font-size: .72rem;
   font-weight: 800;
+  letter-spacing: .14em;
+  text-transform: uppercase;
 }
-.stApp:has(.auth-page-marker) .auth-security-note {
-  margin-top: 1rem;
-  padding: .8rem 1rem;
-  border: 1px solid var(--theme-border);
-  border-radius: 14px;
-  background: rgba(255,255,255,.72);
-  color: #454154;
-  font-size: .88rem;
+.quest-heading {
+  position: relative;
+  z-index: 1;
+  margin: .4rem 0 .25rem;
+  color: var(--sq-ink) !important;
+  font-family: var(--sq-heading-font);
+  font-size: 1.95rem;
+  font-weight: 700;
+}
+.quest-hero p {
+  position: relative;
+  z-index: 1;
+  max-width: 68%;
+  color: var(--sq-muted) !important;
+  font-weight: 500;
+  margin: 0;
+}
+
+.stat-card {
+  min-height: 122px;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--sq-border);
+  border-radius: var(--sq-radius);
+  background: var(--sq-surface);
+  box-shadow: var(--sq-shadow);
+}
+.stat-icon { font-size: 1.35rem; }
+.stat-value {
+  color: var(--sq-accent) !important;
+  font-family: var(--sq-heading-font);
+  font-size: 1.5rem;
+  font-weight: 700;
+  margin: .35rem 0;
+}
+.stat-label { color: var(--sq-ink); font-size: .84rem; font-weight: 700; }
+.stat-note { color: var(--sq-muted); font-size: .78rem; margin-top: .15rem; }
+
+.sq-callout {
+  padding: .95rem 1.15rem;
+  margin: .5rem 0 1rem;
+  border: 1px solid var(--sq-border);
+  border-left: 4px solid var(--sq-accent);
+  border-radius: calc(var(--sq-radius) * 0.7);
+  background: var(--sq-surface-2);
+  color: var(--sq-ink);
+  line-height: 1.55;
+}
+
+.level-up-banner {
+  padding: 1rem 1.25rem;
+  margin: .6rem 0 1rem;
+  border: 2px solid var(--sq-accent);
+  border-radius: var(--sq-radius);
+  color: var(--sq-ink);
+  background: var(--sq-accent-soft);
+  font-size: 1.1rem;
+  font-weight: 800;
   text-align: center;
+  box-shadow: var(--sq-shadow);
 }
+
+[data-testid="stVerticalBlockBorderWrapper"] {
+  background: var(--sq-surface) !important;
+  border: 1px solid var(--sq-border) !important;
+  border-radius: var(--sq-radius) !important;
+  box-shadow: var(--sq-shadow);
+  transition: transform .16s ease, border-color .16s ease;
+}
+[data-testid="stVerticalBlockBorderWrapper"]:hover {
+  border-color: var(--sq-accent) !important;
+  transform: translateY(-1px);
+}
+[data-testid="stAlert"] {
+  background: var(--sq-surface-2) !important;
+  border: 1px solid var(--sq-border) !important;
+  border-radius: calc(var(--sq-radius) * 0.75) !important;
+}
+[data-testid="stProgressBar"] > div > div {
+  background: var(--sq-accent) !important;
+}
+[data-testid="stMetric"] {
+  padding: .8rem 1rem;
+  border: 1px solid var(--sq-border);
+  border-radius: var(--sq-radius);
+  background: var(--sq-surface);
+}
+[data-testid="stMetricValue"] { color: var(--sq-accent) !important; }
+
+.stButton > button, .stDownloadButton > button {
+  border: 1px solid var(--sq-border) !important;
+  border-radius: calc(var(--sq-radius) * 0.6) !important;
+  color: var(--sq-ink) !important;
+  background: var(--sq-surface-2) !important;
+  font-weight: 600 !important;
+  transition: transform .14s ease, border-color .14s ease, filter .14s ease;
+}
+.stButton > button:hover, .stDownloadButton > button:hover {
+  border-color: var(--sq-accent) !important;
+  transform: translateY(-1px);
+}
+.stButton > button[kind="primary"] {
+  background: var(--sq-accent) !important;
+  border-color: var(--sq-accent) !important;
+  color: var(--sq-btn-text) !important;
+}
+.stButton > button[kind="primary"] * {
+  color: var(--sq-btn-text) !important;
+}
+
+input, textarea, [data-baseweb="select"] > div {
+  color: var(--sq-ink) !important;
+  background-color: var(--sq-input-bg) !important;
+  border-color: var(--sq-border) !important;
+}
+[data-baseweb="popover"], [data-baseweb="menu"], [data-baseweb="menu"] * {
+  color: var(--sq-ink) !important;
+  background: var(--sq-surface) !important;
+}
+[data-testid="stTabs"] [role="tab"] {
+  color: var(--sq-muted) !important;
+  font-weight: 700;
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+  color: var(--sq-accent) !important;
+}
+code { color: var(--sq-accent) !important; }
+
 .leaderboard-shell {
   padding: 1.25rem;
-  border: 1px solid var(--theme-border);
-  border-radius: 20px;
-  background: linear-gradient(145deg, #fff, var(--purple-light));
-  box-shadow: 0 12px 30px rgba(34,24,58,.09);
+  border: 1px solid var(--sq-border);
+  border-radius: var(--sq-radius);
+  background: var(--sq-surface);
+  box-shadow: var(--sq-shadow);
 }
 .leaderboard-topline {
   display: flex;
@@ -979,7 +1033,7 @@ theme_css = """
   justify-content: space-between;
   gap: 1rem;
   margin-bottom: 1rem;
-  color: #454154;
+  color: var(--sq-muted);
   font-size: .72rem;
   font-weight: 800;
   letter-spacing: .12em;
@@ -992,72 +1046,35 @@ theme_css = """
   align-items: center;
   gap: .85rem;
   padding: .8rem 1rem;
-  border: 1px solid var(--theme-border);
-  border-radius: 14px;
-  background: rgba(255,255,255,.9);
-  color: #171522;
+  border: 1px solid var(--sq-border);
+  border-radius: calc(var(--sq-radius) * 0.7);
+  background: var(--sq-surface-2);
+  color: var(--sq-ink);
 }
-.leaderboard-row.leaderboard-first {
-  border-color: #e5c365;
-  background: linear-gradient(105deg, #fff4ca, #fffdf6 72%);
-}
-.leaderboard-row.leaderboard-second { background: linear-gradient(105deg, #f1f0f5, #fff 72%); }
-.leaderboard-row.leaderboard-third { background: linear-gradient(105deg, #f9e9dc, #fff 72%); }
+.leaderboard-row.leaderboard-first { border-color: #e5c365; }
 .leaderboard-row.leaderboard-you {
-  border: 2px solid var(--purple);
-  box-shadow: 0 0 0 3px var(--purple-light);
+  border: 2px solid var(--sq-accent);
+  background: var(--sq-accent-soft);
 }
-.leaderboard-rank {
-  color: var(--purple);
-  font-size: 1.12rem;
-  font-weight: 900;
-  text-align: center;
-}
-.leaderboard-name { color: #171522; font-size: 1rem; font-weight: 800; }
-.leaderboard-tag {
-  margin-top: .14rem;
-  color: #625e70;
-  font-size: .7rem;
-  font-weight: 700;
-  letter-spacing: .07em;
-  text-transform: uppercase;
-}
-.leaderboard-score { color: #171522; font-size: 1rem; font-weight: 900; text-align: right; }
-.leaderboard-score span { display: block; color: #625e70; font-size: .68rem; letter-spacing: .08em; }
-.leaderboard-empty {
-  padding: 1rem;
-  border-radius: 14px;
-  background: rgba(255,255,255,.78);
-  color: #302c3f;
-  text-align: center;
-}
+.leaderboard-rank { color: var(--sq-accent); font-size: 1.12rem; font-weight: 900; text-align: center; }
+.leaderboard-name { color: var(--sq-ink); font-size: 1rem; font-weight: 800; }
+.leaderboard-tag { margin-top: .14rem; color: var(--sq-muted); font-size: .7rem; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
+.leaderboard-score { color: var(--sq-ink); font-size: 1rem; font-weight: 900; text-align: right; }
+.leaderboard-score span { display: block; color: var(--sq-muted); font-size: .68rem; letter-spacing: .08em; }
+.leaderboard-empty { padding: 1rem; border-radius: 14px; background: var(--sq-surface-2); color: var(--sq-ink); text-align: center; }
+
 .notebook-cover {
-  padding: 1.6rem 1.8rem;
+  padding: 1.5rem 1.7rem;
   margin: .25rem 0 1.1rem;
-  border: 1px solid #e8dcc5;
-  border-left: 9px solid #a58a5b;
-  border-radius: 20px;
-  background:
-    radial-gradient(ellipse at 92% 10%, rgba(218,231,207,.7), transparent 34%),
-    linear-gradient(125deg, #fffdf7, #f5ecdc);
-  box-shadow: 0 12px 26px rgba(89,70,42,.1);
+  border: 1px solid var(--sq-border);
+  border-left: 8px solid var(--sq-accent);
+  border-radius: var(--sq-radius);
+  background: var(--sq-surface);
+  box-shadow: var(--sq-shadow);
 }
-.notebook-cover-label {
-  color: #81714f;
-  font-size: .7rem;
-  font-weight: 800;
-  letter-spacing: .16em;
-  text-transform: uppercase;
-}
-.notebook-cover-title {
-  margin: .45rem 0;
-  color: #302a20;
-  font-family: Georgia, serif;
-  font-size: 1.8rem;
-  font-weight: 700;
-  overflow-wrap: anywhere;
-}
-.notebook-cover-meta { color: #675c4a; font-size: .95rem; }
+.notebook-cover-label { color: var(--sq-muted); font-size: .7rem; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; }
+.notebook-cover-title { margin: .45rem 0; color: var(--sq-ink); font-family: var(--sq-heading-font); font-size: 1.75rem; font-weight: 700; overflow-wrap: anywhere; }
+.notebook-cover-meta { color: var(--sq-muted); font-size: .95rem; }
 .notebook-highlight-card {
   padding: .9rem 1rem;
   margin: .45rem 0;
@@ -1065,7 +1082,7 @@ theme_css = """
   border-left: 5px solid #d5b66d;
   border-radius: 12px;
   background: #fffdf7;
-  color: #352f27;
+  color: #352f27 !important;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1073,25 +1090,31 @@ theme_css = """
 .notebook-highlight-rose { border-left-color: #d48e8e; background: #fff0ef; }
 .notebook-highlight-sage { border-left-color: #789a78; background: #eff6ed; }
 .notebook-highlight-lavender { border-left-color: #9983c5; background: #f5f0ff; }
-.stApp [data-testid="stTextArea"] textarea {
-  border-radius: 12px !important;
-  color: #302a20 !important;
-  background-color: #fffdf7 !important;
+.auth-page-marker { display: none; }
+.stApp:has(.auth-page-marker) [data-testid="stMainBlockContainer"] { max-width: 850px; padding-top: 2.2rem; }
+.stApp:has(.auth-page-marker) .auth-security-note {
+  margin-top: 1rem;
+  padding: .8rem 1rem;
+  border: 1px solid var(--sq-border);
+  border-radius: calc(var(--sq-radius) * 0.7);
+  background: var(--sq-surface);
+  color: var(--sq-muted);
+  font-size: .88rem;
+  text-align: center;
 }
-@media (max-width: 600px) {
-  .leaderboard-shell { padding: .8rem; }
-  .leaderboard-row { grid-template-columns: 2.4rem minmax(0, 1fr) auto; gap: .55rem; padding: .7rem; }
-  .leaderboard-score { font-size: .9rem; }
-  .notebook-cover { padding: 1.2rem; }
-  .notebook-cover-title { font-size: 1.45rem; }
-  .stApp:has(.auth-page-marker) [data-testid="stMainBlockContainer"] { padding-top: 1.2rem; }
-  .stApp:has(.auth-page-marker) .quest-hero { padding: 1.4rem; }
-  .stApp:has(.auth-page-marker) [data-testid="stTabs"] { padding: .6rem; }
+
+@media (max-width: 800px) {
+  .block-container { padding: 1.1rem 1rem 2rem; }
+  .quest-hero { padding: 1.3rem; }
+  .quest-hero:after { width: 96px; height: 96px; right: -10px; top: 44px; opacity: .28; }
+  .quest-heading { max-width: 80%; font-size: 1.5rem; }
+  .quest-hero p { max-width: 100%; }
+  [data-testid="stVerticalBlockBorderWrapper"]:hover { transform: none; }
 }
 </style>
 """
-for token, color in theme_tokens.items():
-    theme_css = theme_css.replace(token, color)
+for token_name, token_val in theme_cfg.items():
+    theme_css = theme_css.replace(f"__{token_name.upper()}__", token_val)
 st.markdown(theme_css, unsafe_allow_html=True)
 
 
@@ -1235,6 +1258,9 @@ def _earned_xp(documents: list[dict[str, Any]]) -> int:
         for answer in (lesson.get("quest_answers") or {}).values():
             if isinstance(answer, dict) and answer.get("correct") is True:
                 total_xp += 10
+        for answer in (lesson.get("cram_answers") or {}).values():
+            if isinstance(answer, dict) and answer.get("correct") is True:
+                total_xp += 10
     return total_xp
 
 
@@ -1263,6 +1289,12 @@ def _progress_counts(documents: list[dict[str, Any]]) -> tuple[int, int]:
             answered += min(len(quest_answers), len(quest_questions))
             if quest_questions and len(quest_answers) >= len(quest_questions):
                 completed += 1
+        cram_kit = lesson.get("cram_kit")
+        cram_answers = lesson.get("cram_answers")
+        if isinstance(cram_kit, dict) and isinstance(cram_answers, dict):
+            rapid_quiz = cram_kit.get("rapid_quiz") or []
+            if isinstance(rapid_quiz, list):
+                answered += min(len(cram_answers), len(rapid_quiz))
     return completed, answered
 
 
@@ -1283,8 +1315,96 @@ def _subject_xp(documents: list[dict[str, Any]]) -> dict[str, int]:
         for answer in (lesson.get("quest_answers") or {}).values():
             if isinstance(answer, dict) and answer.get("correct") is True:
                 subject_total += 10
+        for answer in (lesson.get("cram_answers") or {}).values():
+            if isinstance(answer, dict) and answer.get("correct") is True:
+                subject_total += 10
         result[subject] = result.get(subject, 0) + subject_total
     return result
+
+
+def _load_study_sessions(store: SupabaseStore | None) -> list[dict[str, Any]]:
+    local_logs = st.session_state.setdefault("study_timer_logs", [])
+    remote_logs: list[dict[str, Any]] = []
+    if store is not None and hasattr(store, "list_study_sessions"):
+        remote_logs = store.list_study_sessions()
+    if remote_logs:
+        seen_ids = {item.get("id") for item in remote_logs if isinstance(item, dict)}
+        merged = list(remote_logs)
+        for item in local_logs:
+            if isinstance(item, dict) and item.get("id") not in seen_ids:
+                merged.append(item)
+        return merged
+    return list(local_logs)
+
+
+def _total_study_minutes(sessions: list[dict[str, Any]]) -> int:
+    return sum(
+        int(item.get("minutes", 0))
+        for item in sessions
+        if isinstance(item, dict) and isinstance(item.get("minutes"), (int, float))
+    )
+
+
+def _render_study_timer(
+    store: SupabaseStore | None,
+    documents: list[dict[str, Any]] | None = None,
+    *,
+    key_suffix: str = "global",
+) -> None:
+    doc_options: list[tuple[str | None, str]] = [(None, "General Study")]
+    if documents:
+        for doc in documents[:15]:
+            doc_id = doc.get("id")
+            if doc_id:
+                doc_options.append((doc_id, doc.get("filename", "Study PDF")))
+
+    selected_idx = 0
+    if len(doc_options) > 1:
+        selected_idx = st.selectbox(
+            "Link timer to material (optional)",
+            range(len(doc_options)),
+            format_func=lambda idx: doc_options[idx][1],
+            key=f"timer-doc-select-{key_suffix}",
+        )
+    linked_doc_id = doc_options[selected_idx][0]
+
+    timer_event = STUDY_TIMER_WIDGET(
+        data={
+            "surface": theme_cfg["surface"],
+            "bg": theme_cfg["bg"],
+            "ink": theme_cfg["ink"],
+            "muted": theme_cfg["muted"],
+            "accent": theme_cfg["accent"],
+            "soft": theme_cfg["accent_soft"],
+            "border": theme_cfg["border"],
+            "btnText": theme_cfg["btn_text"],
+        },
+        key=f"study-timer-widget-{key_suffix}",
+        height=185,
+        on_session_logged_change=lambda: None,
+    )
+    logged = timer_event.get("session_logged") if isinstance(timer_event, dict) else None
+    if isinstance(logged, dict) and logged.get("id"):
+        seen_ids = st.session_state.setdefault("study_timer_seen_ids", set())
+        if logged["id"] not in seen_ids:
+            seen_ids.add(logged["id"])
+            minutes = max(1, int(logged.get("minutes", 25)))
+            mode = str(logged.get("mode", "Pomodoro"))
+            saved_row = None
+            if store is not None and hasattr(store, "log_study_session"):
+                saved_row = store.log_study_session(mode, minutes, linked_doc_id)
+            st.session_state.setdefault("study_timer_logs", []).insert(
+                0,
+                saved_row
+                or {
+                    "id": logged["id"],
+                    "mode": mode,
+                    "minutes": minutes,
+                    "document_id": linked_doc_id,
+                },
+            )
+            st.toast(f"Logged {minutes} min ({mode})! Great focus!", icon="⏱️")
+            st.rerun()
 
 
 def _guest_documents() -> list[dict[str, Any]]:
@@ -1332,16 +1452,37 @@ def render_home(store: SupabaseStore | None) -> None:
         "Ready for your next level? Turn your study materials into quests, build mastery, and celebrate every win.",
     )
 
+    sessions = _load_study_sessions(store)
+    total_minutes = _total_study_minutes(sessions)
     metrics = st.columns(4)
     cards = [
         ("⚡", f"{xp:,}", "Quest XP", f"{100 - xp % 100} XP to level {level + 1}"),
         ("🏅", f"Level {level}", "Explorer rank", f"{xp % 100}/100 XP this level"),
-        ("🎯", str(completed), "Quests completed", "PDF quizzes and challenges"),
-        ("📚", str(len(documents)), "Study materials", "In your private library"),
+        ("⏱️", f"{total_minutes}m", "Focus time", f"{len(sessions)} study session(s) logged"),
+        ("📚", str(len(documents)), "Study materials", f"{completed} quests completed"),
     ]
     for column, card in zip(metrics, cards):
         with column:
             _metric_card(*card)
+
+    with st.expander("🦉 Backbencher One-Night Cram & Study Timer", expanded=False):
+        c1, c2 = st.columns([1.2, 1], gap="large")
+        with c1:
+            st.markdown("#### Exam tomorrow? Finish your syllabus tonight.")
+            st.write(
+                "Get an hour-by-hour survival plan, 80/20 simple-English summary, formula sheet, "
+                "likely exam questions with simple answers, and a rapid-fire quiz."
+            )
+            st.button(
+                "🦉 Open One-Night Cram Mode",
+                type="primary",
+                key="home-nav-cram",
+                on_click=_navigate_to,
+                args=("🦉  One-Night Cram",),
+            )
+        with c2:
+            st.markdown("#### Quick Focus Timer")
+            _render_study_timer(store, documents, key_suffix="home")
 
     st.write("")
     left, right = st.columns([1.5, 1], gap="large")
@@ -1361,7 +1502,7 @@ def render_home(store: SupabaseStore | None) -> None:
         with st.container(border=True):
             by_subject = _subject_xp(documents)
             if any(by_subject.values()):
-                st.bar_chart(by_subject, color="#e8c36a")
+                st.bar_chart(by_subject, color=theme_cfg["accent"])
             else:
                 st.caption("Complete questions to start earning XP by subject.")
     with right:
@@ -2253,6 +2394,303 @@ def render_friend_arena(store: SupabaseStore | None) -> None:
                         st.rerun()
 
 
+def _format_cram_markdown(document_name: str, cram_kit: dict[str, Any]) -> str:
+    lines = [
+        f"# {cram_kit.get('headline', 'One-Night Cram Cheat Sheet')}",
+        f"Source: {document_name} · Time Budget: {cram_kit.get('hours_left', 6)} hours\n",
+        "## Hour-by-Hour Crash Plan",
+    ]
+    for block in cram_kit.get("time_plan") or []:
+        lines.append(f"- **{block.get('slot')}** — {block.get('focus')} ({block.get('goal', '')})")
+    lines.append("\n## 80/20 High-Yield Simple Notes")
+    for note in cram_kit.get("high_yield_notes") or []:
+        lines.append(f"### {note.get('topic')}\n{note.get('simple_summary')}")
+        if note.get("memory_hook"):
+            lines.append(f"> Memory hook: {note['memory_hook']}")
+    if cram_kit.get("formula_sheet"):
+        lines.append("\n## Formulas & Theorems")
+        for f in cram_kit["formula_sheet"]:
+            lines.append(f"- **{f.get('name')}**: `{f.get('formula_latex', '')}` — {f.get('when_to_use', '')}")
+    if cram_kit.get("likely_questions"):
+        lines.append("\n## Likely Exam Questions & Simple Answers")
+        for idx, q in enumerate(cram_kit["likely_questions"], start=1):
+            lines.append(f"**Q{idx}. {q.get('question')}**\n{q.get('simple_answer')}")
+            if q.get("exam_tip"):
+                lines.append(f"_Tip: {q['exam_tip']}_")
+    return "\n\n".join(lines)
+
+
+def render_cram_mode(store: SupabaseStore | None) -> None:
+    _render_hero(
+        "BACKBENCHER SURVIVAL MODE",
+        "One-Night Syllabus Cram",
+        "Exam tomorrow? Get an hour-by-hour crash plan, dead-simple summaries, formulas, likely exam questions, and a rapid-fire quiz.",
+    )
+    render_ai_engine_settings()
+
+    documents = _load_documents(store)
+    if documents is None:
+        return
+
+    with st.container(border=True):
+        st.markdown("### 1. Pick your PDF or upload notes")
+        source_tab_lib, source_tab_up = st.tabs(["📚 From Study Library", "⬆️ Quick Upload PDF"])
+        selected_doc: dict[str, Any] | None = None
+
+        with source_tab_lib:
+            if not documents:
+                st.info("No PDFs in your library yet. Upload one in the next tab or in Study Library.")
+            else:
+                doc_labels = [
+                    f"{doc.get('filename', 'PDF')} ({doc.get('subject') or UNCLASSIFIED_SUBJECT})"
+                    for doc in documents
+                ]
+                chosen_idx = st.selectbox(
+                    "Choose material to cram",
+                    range(len(documents)),
+                    format_func=lambda idx: doc_labels[idx],
+                    key="cram-library-select",
+                )
+                selected_doc = documents[chosen_idx]
+
+        with source_tab_up:
+            cram_upload = st.file_uploader(
+                "Upload a PDF for one-night cramming",
+                type=["pdf"],
+                key="cram-pdf-upload",
+            )
+            if cram_upload is not None and st.button(
+                "Save & Use This PDF",
+                type="primary",
+                key="cram-save-upload",
+            ):
+                pdf_bytes = cram_upload.getvalue()
+                try:
+                    pdf_text = extract_pdf_text(pdf_bytes)
+                    if store is not None:
+                        created = store.add_document(cram_upload.name, pdf_bytes)
+                        st.session_state.setdefault("pdf_text_cache", {})[created["id"]] = pdf_text
+                    else:
+                        doc_id = uuid.uuid4().hex
+                        st.session_state.setdefault("guest_library", []).append(
+                            {
+                                "id": doc_id,
+                                "filename": cram_upload.name,
+                                "pdf_bytes": pdf_bytes,
+                                "subject": UNCLASSIFIED_SUBJECT,
+                                "topic_name": "",
+                                "lesson": None,
+                            }
+                        )
+                        st.session_state.setdefault("pdf_text_cache", {})[doc_id] = pdf_text
+                except (StudyContentError, SupabaseError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.success(f"Added {cram_upload.name}! Select it under 'From Study Library'.")
+                    st.rerun()
+
+    if selected_doc is None:
+        return
+
+    lesson = _restore_lesson(selected_doc)
+    if lesson is None:
+        lesson = {
+            "document_id": selected_doc["id"],
+            "filename": selected_doc["filename"],
+            "title": selected_doc["filename"],
+            "subject": selected_doc.get("subject", "Other"),
+            "topic_name": selected_doc.get("topic_name", ""),
+            "session_id": uuid.uuid4().hex[:10],
+            "topics": [],
+            "answers": {},
+            "revision_answers": {},
+            "reviews": {},
+            "review_answers": {},
+            "review_skipped": {},
+            "quest_answers": {},
+            "chat_history": [],
+            "cram_answers": {},
+        }
+
+    st.markdown("### 2. Configure tonight's crash plan")
+    cfg1, cfg2 = st.columns([1, 2])
+    hours_left = cfg1.select_slider(
+        "Hours left until exam",
+        options=[2, 4, 6, 8, 12],
+        value=int((lesson.get("cram_kit") or {}).get("hours_left", 6)),
+        key="cram-hours-slider",
+    )
+    focus_topics = cfg2.text_input(
+        "Must-cover chapters or syllabus keywords (optional)",
+        placeholder="e.g., Unit 3 Eigenvalues, Bayes Theorem, Dynamic Programming",
+        key="cram-focus-input",
+    )
+
+    cram_kit = lesson.get("cram_kit")
+    btn_label = "⚡ Regenerate One-Night Survival Kit" if isinstance(cram_kit, dict) else "⚡ Build One-Night Survival Kit"
+    if st.button(btn_label, type="primary", key="build-cram-kit-btn"):
+        try:
+            pdf_text = get_pdf_text_for_document(selected_doc, store)
+            if not pdf_text:
+                raise StudyContentError("Could not read text from this PDF.")
+            client, model = _client_and_model()
+            with st.spinner("Distilling the 80/20 exam essentials..."):
+                new_kit = generate_cram_kit(
+                    client=client,
+                    model=model,
+                    source_text=pdf_text,
+                    hours_left=hours_left,
+                    focus_topics=focus_topics,
+                )
+        except (StudyContentError, ModelServiceError, SupabaseError) as exc:
+            st.error(str(exc))
+        else:
+            updated_lesson = copy.deepcopy(lesson)
+            updated_lesson["cram_kit"] = new_kit
+            updated_lesson["cram_answers"] = {}
+            if _commit_lesson(lesson, updated_lesson, store):
+                st.rerun()
+
+    if not isinstance(cram_kit, dict):
+        st.info("Click **Build One-Night Survival Kit** to get your crash plan, simple notes, formulas, likely exam questions, and rapid quiz.")
+        return
+
+    st.divider()
+    top_l, top_r = st.columns([2.2, 1])
+    with top_l:
+        st.subheader(f"🦉 {cram_kit.get('headline', 'One-Night Survival Kit')}")
+        st.caption(f"{selected_doc.get('filename')} · {cram_kit.get('hours_left', 6)}h crash strategy")
+    with top_r:
+        st.download_button(
+            "⬇️ Download Cheat Sheet (.md)",
+            data=_format_cram_markdown(selected_doc.get("filename", "PDF"), cram_kit),
+            file_name=f"cram_cheatsheet_{selected_doc.get('filename', 'study')}.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+
+    plan_tab, formula_tab, exam_q_tab, quiz_tab, ask_tab = st.tabs(
+        [
+            "🗺️ Crash Plan & 80/20 Notes",
+            "📐 Formula & Theorem Sheet",
+            "📝 Likely Exam Q&A",
+            "⚡ Panic Rapid Quiz",
+            "💬 Ask Last-Minute Doubt",
+        ]
+    )
+
+    with plan_tab:
+        st.markdown("#### ⏳ Hour-by-Hour Survival Plan")
+        for block in cram_kit.get("time_plan") or []:
+            with st.container(border=True):
+                st.markdown(f"**{block.get('slot', '')} — {block.get('focus', '')}**")
+                if block.get("goal"):
+                    st.caption(f"Goal: {block['goal']}")
+
+        st.markdown("#### 🎯 80/20 Must-Know Concepts (Simple English)")
+        for note in cram_kit.get("high_yield_notes") or []:
+            with st.container(border=True):
+                st.markdown(f"#### {note.get('topic', '')}")
+                st.markdown(note.get("simple_summary", ""))
+                if note.get("memory_hook"):
+                    st.markdown(
+                        f'<div class="sq-callout"><strong>🧠 Memory Hook:</strong> {html.escape(note["memory_hook"])}</div>',
+                        unsafe_allow_html=True,
+                    )
+
+    with formula_tab:
+        formulas = cram_kit.get("formula_sheet") or []
+        if not formulas:
+            st.info("No mathematical formulas or formal theorems were detected for this PDF.")
+        for f in formulas:
+            with st.container(border=True):
+                st.markdown(f"**{f.get('name', 'Key Formula')}**")
+                if f.get("formula_latex"):
+                    st.latex(f["formula_latex"])
+                if f.get("when_to_use"):
+                    st.caption(f"When to use: {f['when_to_use']}")
+
+    with exam_q_tab:
+        st.markdown("#### 📝 High-Probability Exam Questions & Simple Answers")
+        for idx, item in enumerate(cram_kit.get("likely_questions") or [], start=1):
+            with st.expander(f"Q{idx}. {item.get('question', '')}", expanded=idx == 1):
+                st.markdown(item.get("simple_answer", ""))
+                if item.get("exam_tip"):
+                    st.info(f"Exam Tip: {item['exam_tip']}")
+
+    with quiz_tab:
+        rapid_quiz = cram_kit.get("rapid_quiz") or []
+        cram_answers = lesson.get("cram_answers") or {}
+        if not rapid_quiz:
+            st.info("No rapid quiz questions available.")
+        else:
+            correct_count = sum(
+                1 for ans in cram_answers.values() if isinstance(ans, dict) and ans.get("correct")
+            )
+            st.progress(len(cram_answers) / len(rapid_quiz))
+            st.caption(f"Score: {correct_count} of {len(rapid_quiz)} · {len(cram_answers)} answered (+10 XP each)")
+            for q_idx, q in enumerate(rapid_quiz):
+                qid = str(q_idx)
+                st.markdown(f"**{q_idx + 1}. {q['question']}**")
+                feedback = cram_answers.get(qid)
+                if feedback is None:
+                    form_key = f"cram-q-{lesson['session_id']}-{qid}"
+                    with st.form(form_key):
+                        choice = st.radio(
+                            "Select an answer",
+                            q["choices"],
+                            index=None,
+                            key=f"radio-{form_key}",
+                            label_visibility="collapsed",
+                        )
+                        submitted = st.form_submit_button("Check now")
+                    if submitted:
+                        if choice is None:
+                            st.warning("Pick an option first.")
+                        else:
+                            updated_lesson = copy.deepcopy(lesson)
+                            updated_lesson.setdefault("cram_answers", {})[qid] = {
+                                "selected": choice,
+                                "correct": choice == q["choices"][q["answer_index"]],
+                            }
+                            if _commit_lesson(lesson, updated_lesson, store):
+                                st.rerun()
+                else:
+                    if feedback.get("correct"):
+                        st.success(f"Correct! (+10 XP) — {feedback['selected']}")
+                    else:
+                        st.error(f"Missed — your pick: {feedback['selected']}")
+                        st.caption(f"Right answer: {q['choices'][q['answer_index']]}")
+                    st.write(q["explanation"])
+                    if q.get("memory_trick"):
+                        st.caption(f"🧠 Memory trick: {q['memory_trick']}")
+
+    with ask_tab:
+        doubt = st.text_input(
+            "Stuck on something from this PDF? Ask for a 30-second simple explanation:",
+            key=f"cram-doubt-{lesson['session_id']}",
+        )
+        if st.button("Ask AI Now", type="primary", key=f"cram-ask-btn-{lesson['session_id']}"):
+            if not doubt.strip():
+                st.warning("Type your question first.")
+            else:
+                try:
+                    pdf_text = get_pdf_text_for_document(selected_doc, store)
+                    client, model = _client_and_model()
+                    with st.spinner("Breaking it down simply..."):
+                        answer = answer_pdf_question(
+                            client=client,
+                            model=model,
+                            question=doubt,
+                            source_text=pdf_text,
+                            lesson=lesson,
+                        )
+                except (StudyContentError, ModelServiceError, SupabaseError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.markdown(answer)
+
+
 def render_progress(store: SupabaseStore | None) -> None:
     st.markdown('<div class="eyebrow">STATS & TROPHIES</div><h1>Your Progress</h1>', unsafe_allow_html=True)
     documents = _load_documents(store)
@@ -2261,14 +2699,16 @@ def render_progress(store: SupabaseStore | None) -> None:
     xp = _earned_xp(documents)
     level = xp // 100 + 1
     completed, answered = _progress_counts(documents)
+    sessions = _load_study_sessions(store)
+    total_minutes = _total_study_minutes(sessions)
     columns = st.columns(4)
     for column, card in zip(
         columns,
         [
             ("⚡", f"{xp:,}", "Total XP", f"{100 - xp % 100} XP to level {level + 1}"),
             ("🏅", str(level), "Explorer level", "100 XP per level"),
-            ("🎯", str(completed), "Completed quests", "Lessons and challenges"),
-            ("📝", str(answered), "Questions answered", "Across your PDFs"),
+            ("⏱️", f"{total_minutes} min", "Study time logged", f"{len(sessions)} focus session(s)"),
+            ("📝", str(answered), "Questions answered", f"{completed} quests completed"),
         ],
     ):
         with column:
@@ -2280,15 +2720,23 @@ def render_progress(store: SupabaseStore | None) -> None:
         with st.container(border=True):
             by_subject = _subject_xp(documents)
             if any(by_subject.values()):
-                st.bar_chart(by_subject, color="#e8c36a")
+                st.bar_chart(by_subject, color=theme_cfg["accent"])
             else:
                 st.caption("Complete quizzes or quests to see subject XP.")
     with right:
-        st.markdown("### ✨ Next level")
+        st.markdown("### ✨ Next level & Focus Timer")
         with st.container(border=True):
             st.progress((xp % 100) / 100)
             st.caption(f"{xp % 100}/100 XP · {100 - xp % 100} XP to Level {level + 1}")
-            st.caption("Correct first quiz and quest answers earn 10 XP. Revision comebacks earn 15 XP.")
+            st.caption("First quiz, quest, and cram answers earn 10 XP. Revision comebacks earn 15 XP.")
+        with st.container(border=True):
+            st.markdown("#### ⏱️ Live Study Timer")
+            _render_study_timer(store, documents, key_suffix="progress")
+        if sessions:
+            with st.container(border=True):
+                st.markdown("#### Recent Focus Sessions")
+                for session in sessions[:5]:
+                    st.caption(f"• {session.get('minutes', 0)} min — {session.get('mode', 'Focus')}")
 
 
 def render_global_leaderboard(store: SupabaseStore | None) -> None:
@@ -2477,11 +2925,14 @@ def _sign_out() -> None:
         if key.startswith(
             (
                 "pdf_tutor_",
+                "pdf_text_cache",
                 "library_",
                 "quest_",
                 "guest_",
                 "friend_arena_",
                 "study_profile",
+                "study_timer_",
+                "custom_ai_config",
                 "notebook",
             )
         ):
@@ -2536,6 +2987,10 @@ if supabase_store is not None:
 with st.sidebar:
     st.markdown('<div class="brand">StudyQuest 🌱</div>', unsafe_allow_html=True)
     st.markdown('<div class="sidebar-caption">Your learning adventure</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="world-pill">{html.escape(theme_cfg["world_icon"])} {html.escape(theme_cfg["world_badge"])}</div>',
+        unsafe_allow_html=True,
+    )
     st.markdown("---")
     st.markdown('<div class="eyebrow">YOUR REALM</div>', unsafe_allow_html=True)
     page = st.radio(
@@ -2546,6 +3001,7 @@ with st.sidebar:
             "📚  Study library",
             "📓  Study notebook",
             "📘  PDF Tutor",
+            "🦉  One-Night Cram",
             "🏆  Friend arena",
             "🌟  Global leaderboard",
             "👤  My profile",
@@ -2555,18 +3011,23 @@ with st.sidebar:
         key="navigation",
     )
     st.markdown(
-        '<div class="theme-picker-title">GAME THEME</div>',
+        '<div class="theme-picker-title">STUDY MOOD WORLD</div>',
         unsafe_allow_html=True,
     )
     st.selectbox(
-        "Choose a game theme",
+        "Choose your study mood world",
         list(GAME_THEMES),
         key="game_theme",
         label_visibility="collapsed",
     )
+    timer_enabled = st.toggle("⏱️ Study Timer", value=False, key="enable_study_timer")
     profile = st.session_state["study_profile"]
     st.caption(f"Signed in as {profile['display_name']}")
     st.button("Log out", use_container_width=True, on_click=_sign_out)
+
+if timer_enabled:
+    with st.expander("⏱️ Active Study Timer — Track Your Focus", expanded=True):
+        _render_study_timer(supabase_store, None, key_suffix="sidebar")
 
 if page.startswith("🏠"):
     render_home(supabase_store)
@@ -2578,6 +3039,8 @@ elif page.startswith("📓"):
     render_notebook(supabase_store)
 elif page.startswith("📘"):
     render_pdf_tutor(supabase_store)
+elif page.startswith("🦉"):
+    render_cram_mode(supabase_store)
 elif page.startswith("🏆"):
     render_friend_arena(supabase_store)
 elif page.startswith("🌟"):

@@ -565,3 +565,30 @@ revoke all on function public.list_study_global_leaderboard(integer)
     from public, anon, authenticated;
 grant execute on function public.list_study_global_leaderboard(integer)
     to authenticated;
+
+create table if not exists public.study_sessions (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references auth.users (id) on delete cascade,
+    document_id uuid references public.study_documents (id) on delete set null,
+    mode text not null default 'Pomodoro',
+    minutes integer not null check (minutes between 1 and 720),
+    created_at timestamptz not null default now()
+);
+
+create index if not exists study_sessions_user_recent_idx
+    on public.study_sessions (user_id, created_at desc);
+
+alter table public.study_sessions enable row level security;
+
+drop policy if exists "Users manage their own study sessions"
+    on public.study_sessions;
+create policy "Users manage their own study sessions"
+    on public.study_sessions
+    for all
+    to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
+grant select, insert, delete
+    on public.study_sessions
+    to authenticated;
