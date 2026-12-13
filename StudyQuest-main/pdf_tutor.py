@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import os
 import uuid
 from typing import Any
@@ -33,6 +34,7 @@ from study_engine import (
     generate_quest_questions,
     generate_study_guide,
 )
+from study_resources import build_video_suggestions
 from study_storage import SupabaseError, SupabaseStore
 
 
@@ -60,7 +62,7 @@ def _build_provider_client(
         if not api_key:
             return None
         model = custom_model or _setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-        return GeminiClient(api_key, max_output_tokens=8_192), model or DEFAULT_GEMINI_MODEL
+        return GeminiClient(api_key, max_output_tokens=32_768), model or DEFAULT_GEMINI_MODEL
     if provider == "groq":
         api_key = custom_key or _setting("GROQ_API_KEY")
         if not api_key:
@@ -689,22 +691,68 @@ def get_pdf_text_for_document(
     return text
 
 
-def _render_topic_details(topic: dict[str, Any]) -> None:
+def _text_items(value: Any) -> list[str]:
+    """Return the non-empty strings from a stored list (old lessons may lack it)."""
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+def _render_video_suggestions(topic: dict[str, Any], subject: str) -> None:
+    suggestions = build_video_suggestions(
+        subject,
+        str(topic.get("title", "")),
+        topic.get("video_search_queries"),
+    )
+    st.markdown("#### 🎬 Watch & learn")
+    st.caption(
+        "These links open YouTube searches, so you always get current videos. "
+        "Pick one that matches your syllabus and level."
+    )
+    st.markdown(
+        "**Search for this topic**\n\n"
+        + "\n".join(f"- [▶ {item['label']}]({item['url']})" for item in suggestions["searches"])
+    )
+    st.markdown(
+        "**Trusted channels for this subject**\n\n"
+        + "\n".join(
+            f"- [{item['label']}]({item['url']}) — {item['note']}"
+            for item in suggestions["channels"]
+        )
+    )
+
+
+def _render_topic_details(topic: dict[str, Any], subject: str = "") -> None:
     detailed_summary = topic.get("detailed_summary")
     if isinstance(detailed_summary, str) and detailed_summary.strip():
+        # AI text must be escaped before it is placed inside HTML.
         st.markdown(
-            f'<div class="sq-callout"><strong>Detailed Overview</strong><br>{detailed_summary.strip()}</div>',
+            '<div class="sq-callout"><strong>The big picture</strong><br>'
+            f"{html.escape(detailed_summary.strip())}</div>",
             unsafe_allow_html=True,
         )
 
-    st.markdown("### Learn")
-    for section in topic.get("sections", []):
-        st.markdown(f"#### {section['title']}")
+    sections = topic.get("sections", [])
+    st.markdown("### 📖 Learn it")
+    for number, section in enumerate(sections, start=1):
+        st.markdown(f"#### {number}. {section['title']}")
         st.markdown(section["explanation"])
+
+    key_terms = [
+        term for term in (topic.get("key_terms") or []) if isinstance(term, dict)
+    ]
+    if key_terms:
+        st.markdown("#### 🔑 Key terms")
+        st.markdown(
+            "\n".join(
+                f"- **{term.get('term', '')}** — {term.get('definition', '')}"
+                for term in key_terms
+            )
+        )
 
     theorems = topic.get("theorems")
     if isinstance(theorems, list) and theorems:
-        st.markdown("#### 📐 Theorems, Rules & Formulas")
+        st.markdown("#### 📐 Theorems, rules & formulas")
         for theorem in theorems:
             if not isinstance(theorem, dict):
                 continue
@@ -715,11 +763,11 @@ def _render_topic_details(topic: dict[str, Any]) -> None:
                 if theorem.get("formula_latex"):
                     st.latex(theorem["formula_latex"])
                 if theorem.get("intuition"):
-                    st.caption(f"Intuition & when to use: {theorem['intuition']}")
+                    st.markdown(f"💡 **How to think about it:** {theorem['intuition']}")
 
     examples = topic.get("worked_examples")
     if isinstance(examples, list) and examples:
-        st.markdown("#### 🧮 Worked Examples & Question Explanations")
+        st.markdown("#### 🧮 Worked examples")
         for idx, example in enumerate(examples, start=1):
             if not isinstance(example, dict):
                 continue
@@ -728,7 +776,19 @@ def _render_topic_details(topic: dict[str, Any]) -> None:
                 for step_num, step in enumerate(example.get("steps") or [], start=1):
                     st.markdown(f"{step_num}. {step}")
                 if example.get("final_answer"):
-                    st.success(f"Final Answer: {example['final_answer']}")
+                    st.success(f"Final answer: {example['final_answer']}")
+
+    mistakes = _text_items(topic.get("common_mistakes"))
+    if mistakes:
+        st.markdown("#### ⚠️ Common mistakes to avoid")
+        st.markdown("\n".join(f"- {item}" for item in mistakes))
+
+    takeaways = _text_items(topic.get("key_takeaways"))
+    if takeaways:
+        st.markdown("#### ✅ Remember this")
+        st.markdown("\n".join(f"- {item}" for item in takeaways))
+
+    _render_video_suggestions(topic, subject)
 
 
 def _build_flashcards(lesson: dict[str, Any]) -> list[dict[str, str]]:
@@ -755,15 +815,30 @@ def _build_flashcards(lesson: dict[str, Any]) -> list[dict[str, str]]:
                         "back": back,
                     }
                 )
-        for section in topic.get("sections") or []:
-            if isinstance(section, dict) and section.get("explanation"):
-                cards.append(
-                    {
-                        "tag": f"{topic_title} · Concept",
-                        "front": section.get("title", "Concept"),
-                        "back": section["explanation"],
-                    }
-                )
+        key_terms = [
+            term
+            for term in (topic.get("key_terms") or [])
+            if isinstance(term, dict) and term.get("term") and term.get("definition")
+        ]
+        for term in key_terms:
+            cards.append(
+                {
+                    "tag": f"{topic_title} · Key term",
+                    "front": f"What does **{term['term']}** mean?",
+                    "back": term["definition"],
+                }
+            )
+        if not key_terms:
+            # Older lessons have no key terms; fall back to the section text.
+            for section in topic.get("sections") or []:
+                if isinstance(section, dict) and section.get("explanation"):
+                    cards.append(
+                        {
+                            "tag": f"{topic_title} · Concept",
+                            "front": section.get("title", "Concept"),
+                            "back": section["explanation"],
+                        }
+                    )
         for q in topic.get("quiz") or []:
             if isinstance(q, dict) and q.get("choices"):
                 ans = q["choices"][q["answer_index"]]
@@ -926,7 +1001,7 @@ def _render_lesson(
                 f"Topic {topic_index + 1}: {topic['title']}",
                 expanded=topic_index == 0,
             ):
-                _render_topic_details(topic)
+                _render_topic_details(topic, subject)
         _render_quest_challenge(lesson, store)
         return
 
@@ -956,7 +1031,7 @@ def _render_lesson(
                 expanded=topic_index == 0,
             ):
                 if quest_mode == "explore":
-                    _render_topic_details(topic)
+                    _render_topic_details(topic, subject)
                 _render_quiz(lesson, topic_index, topic, store)
 
         if answered_questions == total_questions and quest_mode == "explore":

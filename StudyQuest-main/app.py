@@ -638,7 +638,7 @@ GAME_THEMES = {
         "surface_2": "#F6EDE6",
         "ink": "#2D2420",
         "muted": "#75655D",
-        "accent": "#C46D7E",
+        "accent": "#A8485B",
         "accent_soft": "#F9E8EC",
         "accent_2": "#6B8E74",
         "btn_text": "#FFFFFF",
@@ -732,9 +732,33 @@ if active_theme not in GAME_THEMES:
     active_theme = "🌸 Aesthetic Pinteresty"
 theme_cfg = GAME_THEMES[active_theme]
 
+
+# Google Fonts query for each font a theme can use. Only the two fonts of the
+# active theme are requested, which keeps first load fast on slow connections.
+FONT_QUERIES = {
+    "Cormorant Garamond": "Cormorant+Garamond:wght@600;700",
+    "DM Sans": "DM+Sans:wght@400;500;600;700",
+    "Fraunces": "Fraunces:opsz,wght@9..144,600;9..144,700",
+    "Fredoka": "Fredoka:wght@500;600;700",
+    "Inter": "Inter:wght@400;500;600;700",
+    "Plus Jakarta Sans": "Plus+Jakarta+Sans:wght@400;500;600;700",
+    "Space Grotesk": "Space+Grotesk:wght@600;700",
+}
+
+
+def _font_import(theme: dict[str, str]) -> str:
+    families: list[str] = []
+    for key in ("heading_font", "body_font"):
+        name = theme[key].split(",")[0].strip().strip("'\"")
+        query = FONT_QUERIES.get(name)
+        if query and query not in families:
+            families.append(query)
+    joined = "&family=".join(families)
+    return f"@import url('https://fonts.googleapis.com/css2?family={joined}&display=swap');"
+
 theme_css = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=DM+Sans:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Fredoka:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap');
+__FONT_IMPORT__
 
 :root {
   color-scheme: __SCHEME__;
@@ -761,7 +785,7 @@ theme_css = """
 html, body, [class*="css"] {
   font-family: var(--sq-body-font) !important;
   color: var(--sq-ink);
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .stApp {
@@ -959,11 +983,10 @@ h3 { font-size: 1.15rem !important; }
   border: 1px solid var(--sq-border) !important;
   border-radius: var(--sq-radius) !important;
   box-shadow: var(--sq-shadow);
-  transition: transform .16s ease, border-color .16s ease;
+  transition: border-color .16s ease;
 }
 [data-testid="stVerticalBlockBorderWrapper"]:hover {
   border-color: var(--sq-accent) !important;
-  transform: translateY(-1px);
 }
 [data-testid="stAlert"] {
   background: var(--sq-surface-2) !important;
@@ -1103,16 +1126,49 @@ code { color: var(--sq-accent) !important; }
   text-align: center;
 }
 
+/* Reading comfort: relaxed line spacing and a capped line length. */
+[data-testid="stMainBlockContainer"] [data-testid="stMarkdownContainer"] p,
+[data-testid="stMainBlockContainer"] [data-testid="stMarkdownContainer"] li {
+  line-height: 1.75;
+}
+[data-testid="stMainBlockContainer"] [data-testid="stMarkdownContainer"] p {
+  max-width: 75ch;
+}
+[data-testid="stMainBlockContainer"] [data-testid="stMarkdownContainer"] li { margin-bottom: .4rem; }
+[data-testid="stMainBlockContainer"] [data-testid="stMarkdownContainer"] h4 {
+  margin-top: 1.6rem;
+  padding-bottom: .3rem;
+  border-bottom: 1px solid var(--sq-border);
+}
+[data-testid="stMainBlockContainer"] [data-testid="stMarkdownContainer"] a {
+  color: var(--sq-accent) !important;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sq-callout { font-size: 1.04rem; line-height: 1.7; }
+
+/* Keyboard users need a visible focus ring. */
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible,
+[role="tab"]:focus-visible, [role="radio"]:focus-visible {
+  outline: 3px solid var(--sq-accent) !important;
+  outline-offset: 2px;
+}
+
+/* Respect "reduce motion" settings. */
+@media (prefers-reduced-motion: reduce) {
+  *, *:before, *:after { animation: none !important; transition: none !important; }
+}
+
 @media (max-width: 800px) {
   .block-container { padding: 1.1rem 1rem 2rem; }
   .quest-hero { padding: 1.3rem; }
   .quest-hero:after { width: 96px; height: 96px; right: -10px; top: 44px; opacity: .28; }
   .quest-heading { max-width: 80%; font-size: 1.5rem; }
   .quest-hero p { max-width: 100%; }
-  [data-testid="stVerticalBlockBorderWrapper"]:hover { transform: none; }
 }
 </style>
 """
+theme_css = theme_css.replace("__FONT_IMPORT__", _font_import(theme_cfg))
 for token_name, token_val in theme_cfg.items():
     theme_css = theme_css.replace(f"__{token_name.upper()}__", token_val)
 st.markdown(theme_css, unsafe_allow_html=True)
