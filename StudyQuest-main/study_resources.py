@@ -91,6 +91,11 @@ def youtube_search_url(query: str) -> str:
     return YOUTUBE_SEARCH_URL + quote_plus(query.strip())
 
 
+def web_search_url(query: str) -> str:
+    """Return a web search URL. Search links stay current; we never invent page URLs."""
+    return "https://www.google.com/search?q=" + quote_plus(query.strip())
+
+
 def channels_for_subject(subject: str) -> tuple[tuple[str, str], ...]:
     """Trusted channels for a subject, falling back to general ones."""
     return SUBJECT_CHANNELS.get(subject, GENERAL_CHANNELS)
@@ -137,3 +142,105 @@ def build_video_suggestions(
             }
         )
     return {"searches": searches, "channels": channels}
+
+
+# Written sources for a fast pass. Queries are search phrases, never guessed links.
+_DEFAULT_READINGS: tuple[tuple[str, str, str], ...] = (
+    ("OpenStax", "Free textbook chapters you can skim tonight", "site:openstax.org {topic}"),
+    ("LibreTexts", "Short university notes on the same ideas", "site:libretexts.org {topic}"),
+    ("Khan Academy", "A compact written walkthrough with examples", "{topic} Khan Academy"),
+)
+
+_SUBJECT_READINGS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "Mathematics": (
+        ("OpenStax", "Free maths textbook sections", "site:openstax.org {topic}"),
+        ("Paul's Online Notes", "Worked problems in a tight format", "Paul's Online Math Notes {topic}"),
+        ("Khan Academy", "Practice sets after a short read", "{topic} Khan Academy practice"),
+    ),
+    "Physics": (
+        ("OpenStax", "University physics chapters", "site:openstax.org University Physics {topic}"),
+        ("HyperPhysics", "One-screen concept maps", "HyperPhysics {topic}"),
+        ("The Feynman Lectures", "Intuition when a formula will not stick", "Feynman lectures {topic}"),
+    ),
+    "Chemistry": (
+        ("OpenStax", "Chemistry textbook sections", "site:openstax.org Chemistry {topic}"),
+        ("LibreTexts", "Worked chemistry notes", "site:libretexts.org chemistry {topic}"),
+        ("Chem Libre", "Reaction summaries", "{topic} chemistry summary notes"),
+    ),
+    "Biology": (
+        ("OpenStax", "Biology textbook chapters", "site:openstax.org Biology {topic}"),
+        ("Khan Academy", "Diagram-led biology notes", "{topic} Khan Academy biology"),
+        ("Nature Education", "Short review articles", "{topic} Scitable nature education"),
+    ),
+    "Computer Science": (
+        ("CS50", "Short problem explanations", "CS50 {topic}"),
+        ("Teach Yourself CS", "What to study if time is short", "{topic} teach yourself cs"),
+        ("freeCodeCamp", "Written guides with examples", "site:freecodecamp.org {topic}"),
+    ),
+    "Economics": (
+        ("OpenStax", "Principles of economics chapters", "site:openstax.org Principles of Economics {topic}"),
+        ("CORE Econ", "Short applied readings", "CORE Econ {topic}"),
+        ("Khan Academy", "Graph-first explanations", "{topic} Khan Academy economics"),
+    ),
+    "History": (
+        ("Khan Academy", "Source-based history notes", "{topic} Khan Academy history"),
+        ("CrashCourse notes", "Chapter summaries", "{topic} Crash Course history notes"),
+        ("LibreTexts", "Survey-course readings", "site:libretexts.org history {topic}"),
+    ),
+    "Geography": (
+        ("LibreTexts", "Physical and human geography notes", "site:libretexts.org geography {topic}"),
+        ("National Geographic Education", "Maps and short explainers", "National Geographic education {topic}"),
+        ("OpenStax", "Survey readings where they exist", "site:openstax.org {topic} geography"),
+    ),
+    "English & Literature": (
+        ("LibreTexts", "Literature guides", "site:libretexts.org {topic} literature"),
+        ("Poetry Foundation", "Primary text when the topic is a poem", "{topic} Poetry Foundation"),
+        ("Khan Academy", "Grammar and reading skills", "{topic} Khan Academy grammar"),
+    ),
+    "General Science": _DEFAULT_READINGS,
+}
+
+
+def readings_for_subject(subject: str) -> tuple[tuple[str, str, str], ...]:
+    """Trusted written sources for a fast study pass."""
+    return _SUBJECT_READINGS.get(subject, _DEFAULT_READINGS)
+
+
+def build_sprint_sources(
+    subject: str,
+    topic_title: str,
+    search_queries: list[str] | None = None,
+) -> dict[str, Any]:
+    """Sources and a marks plan for an all-nighter or a short summary session.
+
+    Links are searches, so they cannot point at a made-up page.
+    """
+    topic = (topic_title or subject or "this topic").strip()
+    videos = build_video_suggestions(subject, topic, search_queries, max_channels=2)
+    # Prefer the fastest overview channel first when the student is short on time.
+    crash = {
+        "label": f"{topic} CrashCourse overview",
+        "note": "One sitting. Use this when you need the whole chapter before dawn.",
+        "url": youtube_search_url(f"CrashCourse {topic}"),
+    }
+    readings: list[dict[str, str]] = []
+    for name, note, template in readings_for_subject(subject):
+        query = template.format(topic=topic)
+        readings.append({"label": name, "note": note, "url": web_search_url(query)})
+
+    return {
+        "all_nighter": [
+            "Spend the first 20 minutes on one CrashCourse-style overview, then stop watching.",
+            "Write the definitions, formulas, and 5-mark points in your own words. That is the score.",
+            "Do descriptive questions before extra videos. Examiners mark written answers, not hours watched.",
+            "In the last hour, redo only the questions you could not finish cleanly.",
+        ],
+        "summary_session": [
+            "Read the big-picture summary and the key terms only.",
+            "Memorise the marking points, not whole paragraphs.",
+            "Answer two descriptive questions out loud, then check them against the model answer.",
+        ],
+        "crash_video": crash,
+        "videos": videos,
+        "readings": readings,
+    }
